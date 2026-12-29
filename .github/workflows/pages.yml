@@ -12,7 +12,7 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install Shiki 0.14.0
@@ -28,13 +28,13 @@ jobs:
         run: |
           shiki run > "$RUNNER_TEMP/areas"
           printf '1\n2\n1144\n1100\n' | diff - "$RUNNER_TEMP/areas"
-      - name: Verify shape measurements and API index
+      - name: Verify registration, shape measurements and API index
         run: |
           (cd examples/vision && shiki run) > "$RUNNER_TEMP/vision"
           (cd examples/matching && shiki run) > "$RUNNER_TEMP/matching"
           node scripts/docs.mjs "$RUNNER_TEMP/matching" < "$RUNNER_TEMP/vision"
           git diff --exit-code -- docs/data.js
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:
           path: docs
@@ -55,4 +55,4 @@ jobs:
     steps:
       - name: Publish Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

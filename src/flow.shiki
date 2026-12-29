@@ -1,0 +1,124 @@
+import raster.{Plane}
+import contour.{Point}
+import transform as t
+import filter as f
+
+pub struct Track {
+  pub start: Point, pub end: Point, pub rms: F64,
+}
+
+fn pyramid(p: Plane, levels: Int, r: Int) -> Result[Array[Plane], String] {
+  let mut images = [p]
+  for k in 1..<levels {
+    let prev = images[k - 1]
+    let w = prev.width / 2
+    let h = prev.height / 2
+    if w < 2 * r + 3 || h < 2 * r + 3 { break }
+    let smooth = f.gaussian(prev, 1.0)?
+    let mut data: Array[F64] = []
+    for y in 0..<h {
+      for x in 0..<w { data = data.push(smooth.data[2 * y * prev.width + 2 * x]) }
+    }
+    images = images.push(Plane.new(w, h, data)?)
+  }
+  Ok(images)
+}
+
+fn inside(p: Plane, x: F64, y: F64, r: Int) -> Bool {
+  x >= r.to_f64() && y >= r.to_f64() && x <= (p.width - r - 1).to_f64() && y <= (p.height - r - 1).to_f64()
+}
+
+// Iterative Lucas-Kanade with a fixed reference gradient for each patch.
+// Unobservable motion (flat or one-dimensional texture) yields None.
+fn one(a: Array[Plane], b: Array[Plane], pt: Point, r: Int, steps: Int) -> Option[Track] {
+  let mut dx = 0.0
+  let mut dy = 0.0
+  let mut error = 0.0
+  for level in 0..<a.len() {
+    let k = a.len() - 1 - level
+    let src = a[k]
+    let dst = b[k]
+    let scale = 2.0.pow(k.to_f64())
+    let x = pt.x / scale
+    let y = pt.y / scale
+    dx *= 2.0
+    dy *= 2.0
+    if !inside(src, x, y, r + 1) {
+      if k == 0 {
+        return None
+      }
+      continue
+    }
+    let mut patches: Array[(F64, F64, F64)] = []
+    let mut xx = 0.0
+    let mut xy = 0.0
+    let mut yy = 0.0
+    for j in (-r)..=r {
+      for i in (-r)..=r {
+        let u = x + i.to_f64()
+        let v = y + j.to_f64()
+        let gx = (t.sample(src, u + 1.0, v, 0.0) - t.sample(src, u - 1.0, v, 0.0)) * 0.5
+        let gy = (t.sample(src, u, v + 1.0, 0.0) - t.sample(src, u, v - 1.0, 0.0)) * 0.5
+        xx += gx * gx
+        xy += gx * gy
+        yy += gy * gy
+        patches = patches.push((t.sample(src, u, v, 0.0), gx, gy))
+      }
+    }
+    let det = xx * yy - xy * xy
+    if det <= 1e-6 * (xx + yy) * (xx + yy) {
+      if k == 0 {
+        return None
+      }
+      continue
+    }
+    let mut converged = false
+    for iter in 0..<steps {
+      if !inside(dst, x + dx, y + dy, r) {
+        return None
+      }
+      let mut bx = 0.0
+      let mut by = 0.0
+      for i in 0..<patches.len() {
+        let u = x + dx + (i % (2 * r + 1) - r).to_f64()
+        let v = y + dy + (i / (2 * r + 1) - r).to_f64()
+        let diff = patches[i].0 - t.sample(dst, u, v, 0.0)
+        bx += diff * patches[i].1
+        by += diff * patches[i].2
+      }
+      let du = (yy * bx - xy * by) / det
+      let dv = (xx * by - xy * bx) / det
+      dx += du
+      dy += dv
+      if du * du + dv * dv < 1e-6 {
+        converged = true
+        break
+      }
+    }
+    if k == 0 {
+      if !converged || !inside(dst, x + dx, y + dy, r) {
+        return None
+      }
+      for i in 0..<patches.len() {
+        let u = x + dx + (i % (2 * r + 1) - r).to_f64()
+        let v = y + dy + (i / (2 * r + 1) - r).to_f64()
+        let diff = patches[i].0 - t.sample(dst, u, v, 0.0)
+        error += diff * diff
+      }
+      error = (error / patches.len().to_f64()).sqrt()
+    }
+  }
+  Some(Track { start: pt, end: Point { x: pt.x + dx, y: pt.y + dy }, rms: error })
+}
+
+/// Sparse pyramidal optical flow. Results retain input order including failed tracks.
+pub fn lucas_kanade(first: Plane, second: Plane, points: Array[Point], radius: Int, levels: Int, steps: Int) -> Result[Array[Option[Track]], String] {
+  if first.width != second.width || first.height != second.height || radius < 1 || radius > 128 || levels < 1 || levels > 12 || steps < 1 {
+    return Err("invalid image sizes or tracking settings")
+  }
+  let a = pyramid(first, levels, radius)?
+  let b = pyramid(second, levels, radius)?
+  let mut out: Array[Option[Track]] = []
+  for pt in points { out = out.push(one(a, b, pt, radius, steps)) }
+  Ok(out)
+}

@@ -18,17 +18,18 @@
 <main>
 <section class="hero">
 <div>
-<div class="eyebrow">SHIKI &nbsp; / &nbsp; GAZO &nbsp; 0.6.0</div>
+<div class="eyebrow">SHIKI &nbsp; / &nbsp; GAZO &nbsp; 0.7.0</div>
 <h1>gazo<span>画像</span></h1>
 <h2>画像を読み、分けて、測る。</h2>
-<p>Shiki の画像処理ライブラリ。写真の編集、形状の計測、特徴点のマッチング、機械学習の前処理をひとつのパッケージで。</p>
+<p>Shiki の画像処理ライブラリ。特徴点から2枚の画像のずれを求め、重ね合わせて変化を調べられます。画像編集、形状計測、機械学習の前処理にも対応。</p>
 <a class="cta" href="#start">使ってみる <span>↓</span></a>
 </div>
-<figure id="matching">
-<div class="strip"><b>01 &nbsp; / &nbsp; 特徴点マッチング</b><span>ORB + RANSAC</span></div>
-<canvas width="1344" height="512" aria-label="左の画像と右の画像の間で対応する特徴点を線で結んだ図"></canvas>
-<div class="switch" role="group" aria-label="対応点の表示">
-<button>原画像</button><button>全候補</button><button aria-pressed="true">一致</button><button>外れ値</button>
+<figure id="alignment">
+<div class="strip"><b>01 &nbsp; / &nbsp; 位置合わせ</b><span>ORB + RANSAC</span></div>
+<div class="comparison"><span>補正前</span><span>補正後</span></div>
+<canvas width="168" height="64" aria-label="位置補正の前後で2枚の画像を比較。右側ではリングだけにずれが残ります"></canvas>
+<div class="switch" role="group" aria-label="位置合わせの比較">
+<button aria-pressed="true">重ね合わせ</button><button>差分</button><button>比較画像</button><button>基準画像</button>
 </div>
 <figcaption aria-live="polite"></figcaption>
 </figure>
@@ -41,7 +42,15 @@
 cd gazo/examples/matching
 shiki run</code></pre>
 <p>別の Shiki プロジェクトから使う場合は、隣に gazo を置き、<code>shiki add gazo --path ../gazo</code> で追加します。</p>
-<p><a href="#matching">冒頭のデモ</a>では、右に6画素、下に4画素移動した画像を使います。リングだけは左に3画素、下に4画素動かしました。「全候補」で対応する点を表示し、「外れ値」で全体の動きから外れた対応を確認できます。</p>
+<figure id="matching">
+<div class="strip"><b>02 &nbsp; / &nbsp; 特徴点マッチング</b><span>ORB + RANSAC</span></div>
+<canvas width="1344" height="512" aria-label="左の画像と右の画像の間で対応する特徴点を線で結んだ図"></canvas>
+<div class="switch" role="group" aria-label="対応点の表示">
+<button>原画像</button><button>全候補</button><button aria-pressed="true">一致</button><button>外れ値</button>
+</div>
+<figcaption aria-live="polite"></figcaption>
+</figure>
+<p><a href="#matching">この作例</a>では、右に6画素、下に4画素移動した画像を使います。リングだけは左に3画素、下に4画素動かしました。「全候補」で対応する点を表示し、「外れ値」で全体の動きから外れた対応を確認できます。</p>
 <pre><code><em>import</em> gazo <em>as</em> g
 <em>import</em> gazo.descriptor <em>as</em> desc
 <em>import</em> gazo.matching <em>as</em> m
@@ -54,6 +63,16 @@ shiki run</code></pre>
   m.ransac(pairs, 1.0, 200, 42)
 }</code></pre>
 <p>ORB で特徴点を検出し、相互に最も近い候補を残します。次に RANSAC で相似変換を推定し、予測した位置から1画素以内の対応だけを採用します。外れ値には別の動きをした点と、誤って対応付けた点の両方が含まれます。<a href="https://github.com/ks250206/gazo/blob/main/examples/matching/src/main.shiki">実行例 ↗</a></p>
+<h2>移動を補正して差分を見る</h2>
+<p>推定した変換は基準画像から比較画像への向きです。比較画像を基準画像に重ねるには <code>inverse</code> で向きを反転してから <code>warp</code> に渡します。</p>
+<pre><code><em>import</em> gazo.transform <em>as</em> t
+
+<em>let</em> fit = estimate(a, b)?
+<em>let</em> forward = t.similarity(fit.model)?
+<em>let</em> aligned = t.warp(b, t.inverse(forward)?, a.width, a.height, 0.03)?</code></pre>
+<p><a href="#alignment">冒頭の比較図</a>では、一致した部分は白、基準画像だけにある部分は緑、比較画像だけにある部分は青で示します。補正後は別方向に動いたリングだけに差が残ります。</p>
+<div class="error-summary"><span>共通領域の平均絶対誤差</span><strong id="error-value"></strong><span id="overlap"></span></div>
+<p>輝度は 0〜1 の範囲です。補正後に両画像で観測できる画素だけを使い、同じ範囲で補正前後の誤差を比べています。画面外を埋めた値は集計に含めません。</p>
 <h2>接触した円を分ける</h2>
 <pre><code><em>import</em> gazo <em>as</em> g
 <em>import</em> gazo.segmentation <em>as</em> seg
@@ -66,7 +85,7 @@ shiki run</code></pre>
   measure.regions(labels, 2.0, 2.0)
 }</code></pre>
 <figure id="circles">
-<div class="strip"><b>02 &nbsp; / &nbsp; 接触した円の分離</b><span>43 × 25 px</span></div>
+<div class="strip"><b>03 &nbsp; / &nbsp; 接触した円の分離</b><span>43 × 25 px</span></div>
 <canvas width="43" height="25" aria-label="左右で接触した2つの円を使った粒子分離の作例"></canvas>
 <div class="switch" aria-label="処理段階" role="group">
 <button>原画像</button><button>連結成分</button><button>距離変換</button><button aria-pressed="true">Watershed</button>
@@ -80,7 +99,7 @@ shiki run</code></pre>
 <div class="eyebrow">02 &nbsp; / &nbsp; MEASURE</div>
 <h2>輪郭から形を読み取る</h2>
 <figure id="vision">
-<div class="strip"><b>03 &nbsp; / &nbsp; 形状の計測</b><span>80 × 45 px</span></div>
+<div class="strip"><b>04 &nbsp; / &nbsp; 形状の計測</b><span>80 × 45 px</span></div>
 <canvas width="80" height="45" aria-label="左から青いリング、緑の斜めの棒、オレンジの円"></canvas>
 <div class="switch" role="group" aria-label="形状の計測">
 <button>原画像</button><button>Sobel</button><button>二値化</button><button aria-pressed="true">領域分割</button>
@@ -98,16 +117,21 @@ shiki run</code></pre>
 <em>let</em> clean = morph.remove_small(mask, 10, true)?
 <em>let</em> ids = s.label(clean, true)?
 <em>let</em> shapes = m.shapes(ids, Some(field), 1.0, 1.0)?</code></pre>
-<p>3つのデモはいずれも Shiki で計算した結果の切り替え表示です。<a href="https://github.com/ks250206/gazo/blob/main/examples/vision/src/main.shiki">形状計測のコードを見る ↗</a></p>
+<p>4つのデモはいずれも Shiki で計算した結果の切り替え表示です。<a href="https://github.com/ks250206/gazo/blob/main/examples/vision/src/main.shiki">形状計測のコードを見る ↗</a></p>
 </section>
 <section id="api">
 <div class="eyebrow">03 &nbsp; / &nbsp; MODULES</div>
 <h2>目的から探す</h2>
 <p>関数名や引数の型で絞り込めます。各行からソースを開けます。</p>
 <label for="query">関数を検索</label> <span id="count" aria-live="polite"></span>
-<input type="search" id="query" placeholder="例　orb、ransac、Mask">
+<input type="search" id="query" placeholder="例　warp、calibrate、Plane">
 <div id="results"></div>
 <dl>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/transform.shiki">gazo.transform ↗</a></dt><dd>対応点からアフィン変換・ホモグラフィを推定。外れ値を含む場合は robust_homography を使います。maps の出力を remap に渡すと座標マップを再利用できます。</dd>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/registration.shiki">gazo.registration ↗</a></dt><dd>位相相関で平行移動をサブピクセル単位で推定。stitch と stitch_rgb は2枚を重ね、画像、画素の有効範囲、原点、重なった画素数を返します。</dd>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/flow.shiki">gazo.flow ↗</a></dt><dd>ピラミッド型 Lucas–Kanade 法で指定した点を追跡します。テクスチャ不足・画像外・未収束の点には None が入ります。</dd>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/camera.shiki">gazo.camera ↗</a></dt><dd>傾きの異なる平面を3視点以上から観測した対応点で内部パラメータを推定。既知の理想点と観測点からレンズ歪みを別途推定し、補正マップを作成します。</dd>
+
 <dt><a href="https://github.com/ks250206/gazo/blob/main/src/feature.shiki">gazo.feature ↗</a></dt><dd>Harris と Shi–Tomasi の応答、局所最大と点間距離による選択、半径 3 の FAST-9。座標は左上原点で、角度は時計回りのラジアンです。</dd>
 <dt><a href="https://github.com/ks250206/gazo/blob/main/src/descriptor.shiki">gazo.descriptor ↗</a></dt><dd>BRIEF・ORB は独自パターンの256ビット、SIFT は整数位置の極値と主方向1つを使う128次元記述子です。OpenCV の記述子との互換性はありません。</dd>
 <dt><a href="https://github.com/ks250206/gazo/blob/main/src/matching.shiki">gazo.matching ↗</a></dt><dd>ハミング距離とユークリッド距離による最近傍、比率テスト、相互照合、相似変換の RANSAC、ゼロ平均正規化相互相関によるテンプレート検索。</dd>
@@ -140,6 +164,6 @@ shiki run</code></pre>
 <p>この例では左右反転してから時計回りに90度回転します。<code>normalize</code> は RGB 値を 255 で割り、指定した平均と標準偏差で標準化します。出力は NCHW 順の <code>std.nn.Batch</code> で、上限は合計 1,048,576 要素です。</p>
 </section>
 </main>
-<footer>gazo &nbsp; / &nbsp; v0.6.0 <a href="https://github.com/ks250206/gazo/blob/main/LICENSE">MIT License ↗</a></footer>
+<footer>gazo &nbsp; / &nbsp; v0.7.0 <a href="https://github.com/ks250206/gazo/blob/main/LICENSE">MIT License ↗</a></footer>
 </body>
 </html>

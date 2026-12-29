@@ -1,8 +1,8 @@
-# gazo（画像） v0.6.0
+# gazo（画像） v0.7.0
 
-[日本語ガイド・デモ・API 検索](https://ks250206.github.io/gazo/) · [特徴点マッチング](examples/matching/src/main.shiki) · [形状計測](examples/vision/src/main.shiki) · [接触した円の分離](examples/particles/src/main.shiki) · [テスト](tests)
+[日本語ガイド・デモ・API 検索](https://ks250206.github.io/gazo/) · [位置合わせ・特徴点マッチング](examples/matching/src/main.shiki) · [形状計測](examples/vision/src/main.shiki) · [接触した円の分離](examples/particles/src/main.shiki) · [テスト](tests)
 
-Image processing, feature matching, quantitative measurements and paired training transforms for Shiki.
+Image processing, feature matching, registration, quantitative measurements and paired training transforms for Shiki.
 
 Shiki の画像を編集し、領域を分けて測り、学習用のバッチに変換するライブラリです。Shiki 0.14.0、Edition 2026 の標準ライブラリだけを使います。
 
@@ -50,12 +50,70 @@ fn estimate(a: g.Plane, b: g.Plane) -> Result[m.Consensus, String] {
 }
 ```
 
-[サンプル](examples/matching/src/main.shiki)では合成画像のリングだけを別方向に移動します。`(cd examples/matching && shiki run)` は、元の画像と移動後の画像、モデルと誤差、採用した添字、対応点の順に配列を出力します。[デモ](https://ks250206.github.io/gazo/#matching)で候補と外れ値を切り替えられます。
+[サンプル](examples/matching/src/main.shiki)では合成画像のリングだけを別方向に移動します。`(cd examples/matching && shiki run)` は、元の画像と移動後の画像、モデルと誤差、採用した添字、補正後の画像、補正前後の平均絶対誤差と共通画素数、対応点の順に配列を出力します。[デモ](https://ks250206.github.io/gazo/#matching)で候補と外れ値を切り替えられます。
 
 - `orb` の引数は画像、FAST のしきい値、オクターブ数、出力数の上限です。輝度 0〜1 を想定しています。BRIEF と ORB は半径 12 画素の領域を確保できない点を除外します。256 個の 0 または 1 を F64 配列で保持します。比較パターンは gazo 独自です。
 - `sift` は各オクターブで 3 段階の DoG 極値とエッジ応答を調べ、整数座標と主方向 1 つから 128 次元の記述子を作ります。サブピクセル補正は行いません。記述子は gazo 内の同じ方式で比較してください。
 - `nearest` は BRIEF・ORB にハミング距離、SIFT にユークリッド距離を使います。上の例では最小距離が第 2 候補の 0.85 倍未満で、双方向に最近傍となる対応だけを残します。比率を 1 にすると第 2 候補の検査を省略できます。
 - `ransac` は相似変換 `u = a*x - b*y + tx`、`v = b*x + a*y + ty` を推定します。上の設定は許容誤差 1 画素、最大 200 回、乱数シード 42 です。返り値の `inliers` は入力した対応点配列に対する添字で、`rms` は採用した点の二乗平均平方根誤差です。
+
+## 画像を重ねる
+
+`gazo.transform` の行列は、入力画像の画素中心から出力画像の画素中心への変換を行優先の 3 × 3 で保持します。右方向を x、下方向を y の正とします。`compose(first, second)` は first を先に適用します。
+
+以下では、比較画像から基準画像への対応点を使って射影変換を推定します。反対向きの対応点で推定した行列は `t.inverse` で反転してください。
+
+```shiki
+import gazo as g
+import gazo.matching as m
+import gazo.transform as t
+import gazo.edit as edit
+
+fn align_rgb(moving: g.Image, reference: g.Image, pairs: Array[m.Pair]) -> Result[g.Image, String] {
+  let fit = t.robust_homography(pairs, 1.5, 200, 42)?
+  let coords = t.maps(fit.model, reference.width, reference.height)?
+  edit.remap(moving, coords, edit.Bilinear, edit.Constant(0))
+}
+```
+
+- `affine` は3組以上、`homography` は4組以上の対応点を使います。一直線上に並ぶ点など、解が一意に決まらない配置は避けてください。`robust_homography` は4組ずつ抽出して出力画像の再投影誤差で判定し、採用した点で正規化 DLT による再推定を試みます。
+- `maps` は逆写像を計算し、各出力画素が参照する入力画像上の x、y 座標を返します。座標マップは同じサイズの連続画像に再利用できます。`transform.remap` は Plane を双一次補間し、`edit.remap` は RGB8 の補間方式と境界処理を選択できます。
+- [デモ](https://ks250206.github.io/gazo/#alignment) は前節の ORB・相似変換による推定結果を使います。リングだけが異なる方向に動く合成例で、共通領域 4,440 画素の平均絶対誤差は 0.1584 から 0.0588 に減少します。
+
+### 平行移動と画像合成
+
+```shiki
+import gazo as g
+import gazo.registration as reg
+import gazo.transform as t
+
+fn combine(a: g.Plane, b: g.Plane) -> Result[reg.Panorama, String] {
+  let delta = reg.phase_correlation(a, b, 8)?
+  let back = t.translation(-delta.dx, -delta.dy)?
+  reg.stitch(a, b, back, 4000000)
+}
+```
+
+- 位相相関は同じ大きさの2画像間で、最初の画像から2枚目への移動量を周期境界で返します。上の例はピーク付近を局所逆 DFT で 1/8 画素刻みに探索します。探索間隔と実測精度は異なります。繰り返し模様や画像幅・高さの半分を超える移動は曖昧になる場合があります。
+- `stitch` と `stitch_rgb` は2枚目から1枚目への行列を使い、各画像端からの距離で重なり部分を重み付けします。`max_pixels` は出力画素数の上限です。出力の `origin_x` と `origin_y` は1枚目の座標系での左上位置、`valid` は少なくとも1枚が寄与した画素、`overlap` は両画像が寄与した画素数です。
+- `flow.lucas_kanade` は指定した点をピラミッド上で追跡する疎な光学フローです。入力点と同じ順序で位置と輝度残差の RMS を返します。画像端や平坦な領域、収束しない点は None です。
+
+### カメラとレンズ
+
+```shiki
+import gazo as g
+import gazo.camera as cam
+import gazo.edit as edit
+
+fn rectify(image: g.Image, k: cam.Intrinsics, d: cam.Distortion) -> Result[g.Image, String] {
+  let maps = cam.undistort_maps(k, d, image.width, image.height)?
+  edit.remap(image, maps, edit.Bilinear, edit.Constant(0))
+}
+```
+
+`camera.calibrate` は Zhang 法の線形初期推定です。同一カメラで異なる傾きの平面を3視点以上観測し、各視点に平面上の実座標 (x, y) と歪み補正済みの画素位置 (u, v) の組を4つ以上渡します。焦点距離 fx・fy、主点 cx・cy、スキューを画素単位で推定します。
+
+`fit_distortion` は内部パラメータを固定し、理想画素位置から観測画素位置への対応で Brown–Conrady モデルの k1、k2、p1、p2、k3 を推定します。中心からの距離や方向が異なる点を使います。点の自動検出や内部パラメータと歪みの同時最適化は含みません。[合成データでの検証例](tests/registration.shiki)
 
 ## モジュール
 
@@ -73,6 +131,10 @@ fn estimate(a: g.Plane, b: g.Plane) -> Result[m.Consensus, String] {
 | [gazo.segmentation](src/segmentation.shiki) | 大津法・多値大津法、Niblack、Sauvola、連結成分、距離変換、Watershed、領域成長、SLIC、Random Walker、Chan–Vese |
 | [gazo.contour](src/contour.shiki) | 境界追跡、凸包、最小外接円・回転外接矩形、Feret 径、楕円近似、スネーク |
 | [gazo.measure](src/measure.shiki) | 領域・輝度統計、形状記述子、最近傍、円相当径の分布、ラインプロファイル |
+| [gazo.transform](src/transform.shiki) | 幾何変換、アフィン・射影推定、RANSAC、逆写像とワープ |
+| [gazo.registration](src/registration.shiki) | 位相相関、サブピクセル推定、2画像の合成 |
+| [gazo.flow](src/flow.shiki) | ピラミッド型 Lucas–Kanade による点追跡 |
+| [gazo.camera](src/camera.shiki) | 平面によるカメラ校正、レンズ歪みの推定と補正 |
 | [gazo.feature](src/feature.shiki) | Harris、Shi–Tomasi、FAST-9 と応答の局所最大抽出 |
 | [gazo.descriptor](src/descriptor.shiki) | BRIEF、ORB、SIFT |
 | [gazo.matching](src/matching.shiki) | 最近傍照合、相似変換の RANSAC、ゼロ平均正規化相互相関によるテンプレート検索 |

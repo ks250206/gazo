@@ -5,6 +5,9 @@ import gazo.segmentation as s
 import gazo.measure as measure
 import gazo.texture as texture
 import gazo.matching as matching
+import gazo.camera as cam
+import gazo.contour as ct
+import gazo.transform as geo
 
 fn near(actual:Array[F64],expected:Array[F64],tolerance:F64) {
   assert actual.len()==expected.len()
@@ -49,5 +52,25 @@ fn near(actual:Array[F64],expected:Array[F64],tolerance:F64) {
   near([gl.contrast,gl.dissimilarity,gl.homogeneity,gl.energy,gl.correlation], [0.9999999999999999, 0.7777777777777777, 0.6333333333333333, 0.3849001794597505, -0.0062111801242235734], 1e-9)
   let hit=matching.template(p,g.Plane.new(3,2,[0.0, 1.0, 2.0, 1.0, 0.0, 2.0])?)?
   assert hit.x==0 && hit.y==0 && (hit.score-(0.5940885543823242)).abs()<1e-6
+  Ok(())
+}
+
+@test fn geometry_reference() -> Result[Unit,String] {
+  let k=cam.Intrinsics{fx:490.0,fy:500.0,cx:321.0,cy:237.0,skew:0.0}
+  let d=cam.Distortion{k1: -0.13,k2:0.031,p1:0.003,p2: -0.006,k3:0.012}
+  let mut distorted:Array[F64]=[]
+  let mut mapped:Array[F64]=[]
+  let h=geo.matrix([1.0, 0.1, 40.0, -0.2, 0.86, 75.0, 0.0006, -0.0005, 1.0])?
+  let points=[0.0, 0.0, 100.0, 50.0, 511.0, 350.0, 620.0, 460.0]
+  for i in 0..<4 {
+    let x=points[2*i]
+    let y=points[2*i+1]
+    let p=cam.distort(k,d,ct.Point{x,y})?
+    distorted=distorted.push(p.x).push(p.y)
+    let q=geo.project(h,x,y)?
+    mapped=mapped.push(q.0).push(q.1)
+  }
+  near(distorted, [18.42097920820197, 16.00053708307786, 107.2387096998878, 57.4940185138108, 505.0636478651299, 347.1237833957095, 598.419907571222, 446.01466395864645], 1e-9)
+  near(mapped, [40.0, 75.0, 140.09661835748793, 94.68599033816426, 517.8508306822199, 241.95828914810886, 618.2136602451839, 303.50262697022765], 1e-9)
   Ok(())
 }

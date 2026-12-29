@@ -1,0 +1,219 @@
+import std.image as im
+import raster.{Plane, Mask}
+import transform as t
+import std.fft
+import std.math
+
+pub struct Shift { pub dx: F64, pub dy: F64, pub peak: F64 }
+
+fn spectrum(p: Plane) -> Result[Array[Array[Complex[F64]]], String] {
+  let mut maxdev = 0.0
+  for v in p.data { maxdev = maxdev.max((v - p.data[0]).abs()) }
+  if !(maxdev > 0.0 && maxdev.is_finite()) {
+    return Err("expected nonconstant finite image")
+  }
+  let mut rows: Array[Array[Complex[F64]]] = []
+  for y in 0..<p.height {
+    let mut row: Array[Complex[F64]] = []
+    for x in 0..<p.width {
+      row = row.push(Complex((p.data[y * p.width + x] - p.data[0]) / maxdev, 0.0))
+    }
+    rows = rows.push(row)
+  }
+  fft.fft2(rows)
+}
+fn signed(x: F64, n: Int) -> F64 {
+  let width = n.to_f64()
+  x - width * (x / width + 0.5).floor()
+}
+fn kernel(n: Int, x: F64) -> Array[Complex[F64]] {
+  let mut values: Array[Complex[F64]] = []
+  for j in 0..<n {
+    let angle = math.tau() * x * signed(j.to_f64(), n) / n.to_f64()
+    values = values.push(Complex(angle.cos(), angle.sin()))
+  }
+  values
+}
+
+/// Displacement from first to second under periodic translation. Use the
+/// inverse displacement to align the second image to the first.
+pub fn phase_correlation(first: Plane, second: Plane, upsample: Int) -> Result[Shift, String] {
+  let w = first.width
+  let h = first.height
+  if w != second.width || h != second.height || w < 2 || h < 2 || upsample < 1 || upsample > 64 {
+    return Err("expected matching images and upsample in 1..64")
+  }
+  let a = spectrum(first)?
+  let b = spectrum(second)?
+  let mut peak = 0.0
+  for y in 0..<h {
+    for x in 0..<w {
+      if x != 0 || y != 0 { peak = peak.max(a[y][x].abs() * b[y][x].abs()) }
+    }
+  }
+  let mut cross: Array[Array[Complex[F64]]] = []
+  let mut count = 0
+  let mut first_x = 0
+  let mut first_y = 0
+  let mut independent = false
+  for y in 0..<h {
+    let mut row: Array[Complex[F64]] = []
+    for x in 0..<w {
+      let z = b[y][x] * a[y][x].conj()
+      if (x != 0 || y != 0) && z.abs() > peak * 1e-12 {
+        row = row.push(z / Complex(z.abs(), 0.0))
+        let kx = if 2 * x >= w { x - w } else { x }
+        let ky = if 2 * y >= h { y - h } else { y }
+        if count == 0 { first_x = kx
+          first_y = ky
+        } else if kx * first_y != ky * first_x { independent = true }
+        count += 1
+      } else { row = row.push(Complex(0.0, 0.0)) }
+    }
+    cross = cross.push(row)
+  }
+  if !independent {
+    return Err("insufficient shared frequencies")
+  }
+  let corr = fft.ifft2(cross)?
+  let mut top = -1.0
+  let mut px = 0
+  let mut py = 0
+  for y in 0..<h {
+    for x in 0..<w {
+      let v = corr[y][x].real()
+      if v > top {
+        top = v
+        px = x
+        py = y
+      }
+    }
+  }
+  if upsample == 1 {
+    return Ok(Shift { dx: signed(px.to_f64(), w), dy: signed(py.to_f64(), h), peak: top * (w * h).to_f64() / count.to_f64() })
+  }
+  // Evaluate a small separable inverse DFT around the integer maximum.
+  // Avoid zero-padding the full image at the requested resolution.
+  let r = (upsample + 1) / 2
+  let mut cols: Array[Array[Complex[F64]]] = []
+  for i in (-r)..=r {
+    let k = kernel(w, px.to_f64() + i.to_f64() / upsample.to_f64())
+    let mut col: Array[Complex[F64]] = []
+    for y in 0..<h {
+      let mut sum = Complex(0.0, 0.0)
+      for x in 0..<w { sum = sum + cross[y][x] * k[x] }
+      col = col.push(sum)
+    }
+    cols = cols.push(col)
+  }
+  let mut best = Shift { dx: 0.0, dy: 0.0, peak: -2.0 }
+  for j in (-r)..=r {
+    let y = py.to_f64() + j.to_f64() / upsample.to_f64()
+    let k = kernel(h, y)
+    for i in (-r)..=r {
+      let mut sum = Complex(0.0, 0.0)
+      for v in 0..<h { sum = sum + cols[i + r][v] * k[v] }
+      let score = sum.real() / count.to_f64()
+      if score > best.peak {
+        let x = px.to_f64() + i.to_f64() / upsample.to_f64()
+        best = Shift { dx: signed(x, w), dy: signed(y, h), peak: score }
+      }
+    }
+  }
+  Ok(best)
+}
+
+pub struct Panorama {
+  pub image: Plane, pub valid: Mask, pub origin_x: Int, pub origin_y: Int, pub overlap: Int,
+}
+fn margin(x: F64, y: F64, p: Plane) -> F64 {
+  (x + 1.0).min(y + 1.0).min(p.width.to_f64() - x).min(p.height.to_f64() - y)
+}
+/// Project the second image into the first image's coordinates. Weight
+/// overlapping intensities by distance to each input's closest edge.
+pub fn stitch(first: Plane, second: Plane, second_to_first: t.Matrix, max_pixels: Int) -> Result[Panorama, String] {
+  if max_pixels < 1 {
+    return Err("invalid canvas budget")
+  }
+  let mut left = 0.0
+  let mut right = (first.width - 1).to_f64()
+  let mut top = 0.0
+  let mut bottom = (first.height - 1).to_f64()
+  let h = second_to_first.data
+  for x in [0.0, (second.width - 1).to_f64()] {
+    for y in [0.0, (second.height - 1).to_f64()] {
+      let den = h[6] * x + h[7] * y + h[8]
+      if den * h[8] <= 0.0 {
+        return Err("unbounded projection")
+      }
+      let (u, v) = t.project(second_to_first, x, y)?
+      left = left.min(u)
+      right = right.max(u)
+      top = top.min(v)
+      bottom = bottom.max(v)
+    }
+  }
+  if !(right - left < max_pixels.to_f64() && bottom - top < max_pixels.to_f64()) {
+    return Err("canvas exceeds budget")
+  }
+  let ox = (left + 1e-9).floor().to_int().ok_or("invalid x origin")?
+  let oy = (top + 1e-9).floor().to_int().ok_or("invalid y origin")?
+  let w = (right - 1e-9).ceil().to_int().ok_or("invalid width")? - ox + 1
+  let height = (bottom - 1e-9).ceil().to_int().ok_or("invalid height")? - oy + 1
+  if w > max_pixels / height {
+    return Err("canvas exceeds budget")
+  }
+  let back = t.inverse(second_to_first)?
+  let mut pixels: Array[F64] = []
+  let mut valid: Array[Bool] = []
+  let mut overlap = 0
+  for j in 0..<height {
+    for i in 0..<w {
+      let x = i + ox
+      let y = j + oy
+      let inside = x >= 0 && x < first.width && y >= 0 && y < first.height
+      let mut value = if inside { first.data[y * first.width + x] } else { 0.0 }
+      let mut covered = inside
+      if let Ok(pos) = t.project(back, x.to_f64(), y.to_f64()) {
+        let (u, v) = pos
+        let weight = margin(u, v, second)
+        if weight >= 1.0 - 1e-9 {
+          let q = t.sample(second, u, v, 0.0)
+          if inside {
+            let a = margin(x.to_f64(), y.to_f64(), first)
+            value = (a * value + weight * q) / (a + weight)
+            overlap += 1
+          } else { value = q }
+          covered = true
+        }
+      }
+      pixels = pixels.push(value)
+      valid = valid.push(covered)
+    }
+  }
+  Ok(Panorama { image: Plane.new(w, height, pixels)?, valid: Mask.new(w, height, valid)?, origin_x: ox, origin_y: oy, overlap })
+}
+
+pub struct RgbPanorama {
+  pub image: im.Image, pub valid: Mask, pub origin_x: Int, pub origin_y: Int, pub overlap: Int,
+}
+fn channel(p: im.Image, c: Int) -> Result[Plane, String] {
+  let mut out: Array[F64] = []
+  for i in 0..<(p.pixels.len() / 3) { out = out.push(p.pixels[3 * i + c].to_f64()) }
+  Plane.new(p.width, p.height, out)
+}
+
+pub fn stitch_rgb(first: im.Image, second: im.Image, second_to_first: t.Matrix, max_pixels: Int) -> Result[RgbPanorama, String] {
+  let a = im.rgb(first.width, first.height, first.pixels)?
+  let b = im.rgb(second.width, second.height, second.pixels)?
+  let mut layers: Array[Panorama] = []
+  for c in 0..<3 {
+    layers = layers.push(stitch(channel(a, c)?, channel(b, c)?, second_to_first, max_pixels)?)
+  }
+  let info = layers[0]
+  let mut rgb: Array[Int] = []
+  for i in 0..<info.image.data.len() {
+    for c in 0..<3 { rgb = rgb.push(layers[c].image.data[i].round().to_int().unwrap().max(0).min(255)) }
+  }
+  Ok(RgbPanorama { image: im.rgb(info.image.width, info.image.height, rgb)?, valid: info.valid, origin_x: info.origin_x, origin_y: info.origin_y, overlap: info.overlap })
+}

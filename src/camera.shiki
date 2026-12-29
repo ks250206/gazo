@@ -1,0 +1,185 @@
+import std.linalg as la
+import matching as m
+import transform as t
+import raster.{Plane}
+import contour.{Point}
+
+pub struct Intrinsics {
+  pub fx: F64, pub fy: F64, pub cx: F64, pub cy: F64, pub skew: F64,
+}
+pub struct Distortion {
+  pub k1: F64, pub k2: F64, pub p1: F64, pub p2: F64, pub k3: F64,
+}
+
+fn valid(k: Intrinsics) -> Bool {
+  k.fx > 0.0 && k.fy > 0.0 && k.fx.is_finite() && k.fy.is_finite() && k.cx.is_finite() && k.cy.is_finite() && k.skew.is_finite()
+}
+fn normalize(k: Intrinsics, u: F64, v: F64) -> Point {
+  let y = (v - k.cy) / k.fy
+  Point { x: (u - k.cx - k.skew * y) / k.fx, y }
+}
+fn pixel(k: Intrinsics, x: F64, y: F64) -> Point {
+  Point { x: k.fx * x + k.skew * y + k.cx, y: k.fy * y + k.cy }
+}
+
+fn coefficients(h: Array[F64], i: Int, j: Int) -> Array[F64] {
+  let a = h[i]
+  let b = h[i + 3]
+  let c = h[i + 6]
+  let u = h[j]
+  let v = h[j + 3]
+  let w = h[j + 6]
+  [a * u, a * v + b * u, b * v, c * u + a * w, c * v + b * w, c * w]
+}
+
+/// Zhang's linear initialization. Each view contains board (x,y) to undistorted
+/// pixel (u,v) pairs, all from the same camera at different board tilts.
+pub fn calibrate(views: Array[Array[m.Pair]]) -> Result[Intrinsics, String] {
+  if views.len() < 3 {
+    return Err("need three or more board orientations")
+  }
+  let mut scale = 0.0
+  for view in views {
+    for p in view { scale = scale.max(p.u.abs()).max(p.v.abs()) }
+  }
+  if !(scale > 0.0 && scale.is_finite()) {
+    return Err("invalid board observations")
+  }
+  let mut rows: Array[Array[F64]] = []
+  for view in views {
+    let mut normalized: Array[m.Pair] = []
+    for p in view {
+      normalized = normalized.push(m.Pair { x: p.x, y: p.y, u: p.u / scale, v: p.v / scale })
+    }
+    let h = t.homography(normalized)?.data
+    let first = coefficients(h, 0, 0)
+    let second = coefficients(h, 1, 1)
+    let mut diff: Array[F64] = []
+    for j in 0..<6 { diff = diff.push(first[j] - second[j]) }
+    // For the first two rotation columns, enforce orthogonality and equal norm.
+    for row in [coefficients(h, 0, 1), diff] {
+      let mut sum = 0.0
+      for x in row { sum += x * x }
+      let norm = sum.sqrt()
+      if !(norm > 0.0) {
+        return Err("degenerate board view")
+      }
+      rows = rows.push(row.iter().map(fn(x: F64) { x / norm }).collect())
+    }
+  }
+  let a = la.from_rows(rows)?
+  let eig = la.eigh(a.transpose()?.matmul(a)?)?
+  if eig.values[1] <= 1e-10 * eig.values[5] {
+    return Err("insufficient independent board tilts")
+  }
+  let b = eig.vectors.col(0).unwrap()
+  let det = b[0] * b[2] - b[1] * b[1]
+  if det <= 0.0 {
+    return Err("invalid camera constraints")
+  }
+  let cy = (b[1] * b[3] - b[0] * b[4]) / det
+  let lambda = b[5] - (b[3] * b[3] + cy * (b[1] * b[3] - b[0] * b[4])) / b[0]
+  if lambda / b[0] <= 0.0 {
+    return Err("nonphysical focal length")
+  }
+  let fx = (lambda / b[0]).sqrt()
+  let fy = (lambda * b[0] / det).sqrt()
+  let skew = -b[1] * fy / b[0]
+  let cx = skew * cy / fy - b[3] / b[0]
+  let k = Intrinsics { fx: fx * scale, fy: fy * scale, cx: cx * scale, cy: cy * scale, skew: skew * scale }
+  if !valid(k) {
+    return Err("invalid intrinsics")
+  }
+  Ok(k)
+}
+
+// Brown-Conrady basis in normalized camera coordinates.
+fn basis(x: F64, y: F64) -> (Array[F64], Array[F64]) {
+  let r = x * x + y * y
+  ([x * r, x * r * r, 2.0 * x * y, r + 2.0 * x * x, x * r * r * r],
+    [y * r, y * r * r, r + 2.0 * y * y, 2.0 * x * y, y * r * r * r])
+}
+
+/// Least-squares fit from ideal pixel positions (x,y) to measured (u,v).
+pub fn fit_distortion(k: Intrinsics, points: Array[m.Pair]) -> Result[Distortion, String] {
+  if !valid(k) || points.len() < 3 {
+    return Err("invalid camera or insufficient observations")
+  }
+  let mut rows: Array[Array[F64]] = []
+  let mut rhs: Array[F64] = []
+  for p in points {
+    let a = normalize(k, p.x, p.y)
+    let b = normalize(k, p.u, p.v)
+    let (u, v) = basis(a.x, a.y)
+    rows = rows.push(u).push(v)
+    rhs = rhs.push(b.x - a.x).push(b.y - a.y)
+  }
+  let c = la.least_squares(la.from_rows(rows)?, rhs)?
+  Ok(Distortion { k1: c[0], k2: c[1], p1: c[2], p2: c[3], k3: c[4] })
+}
+
+fn apply_distortion(d: Distortion, x: F64, y: F64) -> Point {
+  let r = x * x + y * y
+  let factor = 1.0 + r * (d.k1 + r * (d.k2 + r * d.k3))
+  Point { x: x * factor + 2.0 * d.p1 * x * y + d.p2 * (r + 2.0 * x * x), y: y * factor + d.p1 * (r + 2.0 * y * y) + 2.0 * d.p2 * x * y }
+}
+
+pub fn distort(k: Intrinsics, d: Distortion, point: Point) -> Result[Point, String] {
+  if !valid(k) {
+    return Err("invalid intrinsics")
+  }
+  let p = normalize(k, point.x, point.y)
+  let q = apply_distortion(d, p.x, p.y)
+  let out = pixel(k, q.x, q.y)
+  if !out.x.is_finite() || !out.y.is_finite() {
+    return Err("invalid lens projection")
+  }
+  Ok(out)
+}
+
+/// Newton iterations for the inverse Brown-Conrady model.
+pub fn undistort_point(k: Intrinsics, d: Distortion, point: Point) -> Result[Point, String] {
+  if !valid(k) {
+    return Err("invalid intrinsics")
+  }
+  let p = normalize(k, point.x, point.y)
+  let mut x = p.x
+  let mut y = p.y
+  for step in 0..<25 {
+    let q = apply_distortion(d, x, y)
+    let dx = q.x - p.x
+    let dy = q.y - p.y
+    if dx.hypot(dy) < 1e-12 {
+      return Ok(pixel(k, x, y))
+    }
+    let r = x * x + y * y
+    let factor = 1.0 + r * (d.k1 + r * (d.k2 + r * d.k3))
+    let dr = 2.0 * (d.k1 + r * (2.0 * d.k2 + 3.0 * r * d.k3))
+    let xx = factor + dr * x * x + 2.0 * d.p1 * y + 6.0 * d.p2 * x
+    let xy = dr * x * y + 2.0 * (d.p1 * x + d.p2 * y)
+    let yy = factor + dr * y * y + 6.0 * d.p1 * y + 2.0 * d.p2 * x
+    let det = xx * yy - xy * xy
+    if det.abs() < 1e-14 { break }
+    x -= (yy * dx - xy * dy) / det
+    y -= (xx * dy - xy * dx) / det
+  }
+  Err("lens inversion did not converge")
+}
+
+/// Undistortion is an inverse image warp: each ideal output pixel samples
+/// its distorted input location. Reuse with transform.remap or edit.remap.
+pub fn undistort_maps(k: Intrinsics, d: Distortion, width: Int, height: Int) -> Result[t.Maps, String] {
+  if !valid(k) || width < 1 || height < 1 || width > 715827882 / height {
+    return Err("invalid camera or map dimensions")
+  }
+  let mut xs: Array[F64] = []
+  let mut ys: Array[F64] = []
+  for j in 0..<height {
+    for i in 0..<width {
+      let q = distort(k, d, Point { x: i.to_f64(), y: j.to_f64() })?
+      xs = xs.push(q.x)
+      ys = ys.push(q.y)
+    }
+  }
+  Ok(t.Maps { x: Plane.new(width, height, xs)?, y: Plane.new(width, height, ys)? })
+}

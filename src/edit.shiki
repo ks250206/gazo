@@ -1,3 +1,4 @@
+import transform as geo
 import std.math
 import std.image as im
 
@@ -150,4 +151,23 @@ pub fn adjust(image: im.Image, brightness: F64, contrast: F64, saturation: F64, 
     }
   }
   im.rgb(image.width, image.height, out)
+}
+
+/// Reuse the same inverse pixel maps as scalar registration and lens correction.
+pub fn remap(image: im.Image, coords: geo.Maps, k: Kernel, b: Border) -> Result[im.Image, String] {
+  let w = coords.x.width
+  let h = coords.x.height
+  if coords.y.width != w || coords.y.height != h {
+    return Err("map shape mismatch")
+  }
+  for values in [coords.x.data, coords.y.data] {
+    for v in values { if !(v.abs() < 1e15) {
+      return Err("invalid sample coordinate")
+    }
+    }
+  }
+  warp(image, w, h, k, b, fn(x: F64, y: F64) {
+    let i = y.to_int().unwrap() * w + x.to_int().unwrap()
+    (coords.x.data[i], coords.y.data[i])
+  })
 }

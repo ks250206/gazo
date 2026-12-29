@@ -65,3 +65,9 @@ input{width:100%;padding:14px 16px;margin:10px 0;background:white;border:1px sol
 #matching canvas{image-rendering:auto;margin:28px 0 24px}
 #matching figcaption{line-height:1.65;min-height:3em}
 #start h2:not(:first-of-type){margin-top:54px}
+#matching{max-width:610px;margin:32px auto}
+#alignment canvas{margin:10px 0 20px}
+.comparison{display:flex;justify-content:space-around;margin-top:26px;color:#c7d4eb;font-size:13px}
+.error-summary{display:flex;align-items:center;flex-wrap:wrap;gap:16px;justify-content:space-between;border-block:1px solid var(--line);padding:22px 0;font-size:14px}
+.error-summary strong{color:var(--blue);font:600 22px var(--mono)}
+@media(max-width:550px){#alignment button{font-size:10px;padding-inline:0}#alignment button:first-child{flex:1.2}.comparison{font-size:11px}}

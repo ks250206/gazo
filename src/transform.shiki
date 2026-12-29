@@ -1,0 +1,249 @@
+import std.linalg as la
+import matching as m
+import raster.{Plane}
+
+/// Row-major homography. All transforms map source pixel centers to destination.
+pub struct Matrix {
+  pub data: Array[F64],
+  invariant data.len() == 9
+}
+
+pub fn matrix(data: Array[F64]) -> Result[Matrix, String] {
+  if data.len() != 9 {
+    return Err("expected a 3 by 3 matrix")
+  }
+  let mut norm = 0.0
+  for x in data {
+    if !x.is_finite() {
+      return Err("nonfinite coefficient")
+    }
+    norm = norm.max(x.abs())
+  }
+  if norm == 0.0 {
+    return Err("zero matrix")
+  }
+  let divisor = if data[8].abs() > 1e-12 * norm { data[8] } else { norm }
+  let h = data.iter().map(fn(x: F64) { x / divisor }).collect()
+  let a = h[0] * (h[4] * h[8] - h[5] * h[7])
+  let b = h[1] * (h[3] * h[8] - h[5] * h[6])
+  let c = h[2] * (h[3] * h[7] - h[4] * h[6])
+  if (a - b + c).abs() <= 1e-13 * (a.abs() + b.abs() + c.abs()) {
+    return Err("singular transform")
+  }
+  Matrix.try_from(h)
+}
+
+pub fn translation(dx: F64, dy: F64) -> Result[Matrix, String] {
+  matrix([1.0, 0.0, dx, 0.0, 1.0, dy, 0.0, 0.0, 1.0])
+}
+pub fn similarity(model: m.Similarity) -> Result[Matrix, String] {
+  matrix([model.a, -model.b, model.tx, model.b, model.a, model.ty, 0.0, 0.0, 1.0])
+}
+
+pub fn inverse(t: Matrix) -> Result[Matrix, String] {
+  let h = t.data
+  matrix([h[4] * h[8] - h[5] * h[7], h[2] * h[7] - h[1] * h[8], h[1] * h[5] - h[2] * h[4],
+    h[5] * h[6] - h[3] * h[8], h[0] * h[8] - h[2] * h[6], h[2] * h[3] - h[0] * h[5],
+    h[3] * h[7] - h[4] * h[6], h[1] * h[6] - h[0] * h[7], h[0] * h[4] - h[1] * h[3]])
+}
+/// Apply first, then second.
+pub fn compose(first: Matrix, second: Matrix) -> Result[Matrix, String] {
+  let a = la.from_flat(3, 3, first.data)?
+  let b = la.from_flat(3, 3, second.data)?
+  matrix(b.matmul(a)?.to_flat())
+}
+pub fn project(t: Matrix, x: F64, y: F64) -> Result[(F64, F64), String] {
+  let h = t.data
+  let w = h[6] * x + h[7] * y + h[8]
+  if w == 0.0 || !w.is_finite() {
+    return Err("point at infinity")
+  }
+  let u = (h[0] * x + h[1] * y + h[2]) / w
+  let v = (h[3] * x + h[4] * y + h[5]) / w
+  if !u.is_finite() || !v.is_finite() {
+    return Err("invalid projected point")
+  }
+  Ok((u, v))
+}
+
+// Isotropic centering and scaling to RMS radius sqrt(2), in each image.
+fn normalization(points: Array[m.Pair], dest: Bool) -> Result[Matrix, String] {
+  let n = points.len().to_f64()
+  let mut x = 0.0
+  let mut y = 0.0
+  for p in points {
+    x += (if dest { p.u } else { p.x }) / n
+    y += (if dest { p.v } else { p.y }) / n
+  }
+  let mut sum = 0.0
+  for p in points {
+    let dx = (if dest { p.u } else { p.x }) - x
+    let dy = (if dest { p.v } else { p.y }) - y
+    sum += dx * dx + dy * dy
+  }
+  if !(sum > 0.0 && sum.is_finite()) {
+    return Err("invalid or coincident points")
+  }
+  let s = (2.0 * n / sum).sqrt()
+  matrix([s, 0.0, -s * x, 0.0, s, -s * y, 0.0, 0.0, 1.0])
+}
+
+fn fit(points: Array[m.Pair], perspective: Bool) -> Result[Matrix, String] {
+  if points.len() < (if perspective { 4 } else { 3 }) {
+    return Err("insufficient correspondences")
+  }
+  let src = normalization(points, false)?
+  let dst = normalization(points, true)?
+  let mut rows: Array[Array[F64]] = []
+  let mut rhs: Array[F64] = []
+  for p in points {
+    let (x, y) = project(src, p.x, p.y)?
+    let (u, v) = project(dst, p.u, p.v)?
+    if perspective {
+      rows = rows.push([x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y, -u])
+      rows = rows.push([0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y, -v])
+    } else {
+      rows = rows.push([x, y, 1.0, 0.0, 0.0, 0.0]).push([0.0, 0.0, 0.0, x, y, 1.0])
+      rhs = rhs.push(u).push(v)
+    }
+  }
+  let a = la.from_rows(rows)?
+  let h = if perspective {
+    let eigen = la.eigh(a.transpose()?.matmul(a)?)?
+    if eigen.values[1] <= eigen.values[8] * 1e-12 {
+      return Err("degenerate homography")
+    }
+    matrix(eigen.vectors.col(0).unwrap())?
+  } else {
+    matrix(la.least_squares(a, rhs)?.push(0.0).push(0.0).push(1.0))?
+  }
+  compose(compose(src, h)?, inverse(dst)?)
+}
+
+pub fn affine(points: Array[m.Pair]) -> Result[Matrix, String] { fit(points, false) }
+pub fn homography(points: Array[m.Pair]) -> Result[Matrix, String] { fit(points, true) }
+
+pub struct Maps { pub x: Plane, pub y: Plane }
+/// Source coordinates for each destination pixel, suitable for RGB or scalar remapping.
+pub fn maps(t: Matrix, width: Int, height: Int) -> Result[Maps, String] {
+  if width <= 0 || height <= 0 || width > 715827882 / height {
+    return Err("invalid output dimensions")
+  }
+  let back = inverse(t)?
+  let mut xs: Array[F64] = []
+  let mut ys: Array[F64] = []
+  for y in 0..<height {
+    for x in 0..<width {
+      let (u, v) = project(back, x.to_f64(), y.to_f64())?
+      xs = xs.push(u)
+      ys = ys.push(v)
+    }
+  }
+  Ok(Maps { x: Plane.new(width, height, xs)?, y: Plane.new(width, height, ys)? })
+}
+/// Bilinear sampling. Each neighbor outside the input contributes fill.
+pub fn sample(p: Plane, x: F64, y: F64, fill: F64) -> F64 {
+  if !(x > -1.0 && y > -1.0 && x < p.width.to_f64() && y < p.height.to_f64()) {
+    return fill
+  }
+  let l = x.floor().to_int().unwrap()
+  let t = y.floor().to_int().unwrap()
+  let mut value = 0.0
+  for j in t..=(t + 1) {
+    for i in l..=(l + 1) {
+      let v = if i >= 0 && j >= 0 && i < p.width && j < p.height { p.data[j * p.width + i] } else { fill }
+      value += v * (1.0 - (x - i.to_f64()).abs()) * (1.0 - (y - j.to_f64()).abs())
+    }
+  }
+  value
+}
+pub fn remap(p: Plane, coords: Maps, fill: F64) -> Result[Plane, String] {
+  if coords.x.width != coords.y.width || coords.x.height != coords.y.height || !fill.is_finite() {
+    return Err("invalid remap input")
+  }
+  let mut out: Array[F64] = []
+  for i in 0..<coords.x.data.len() { out = out.push(sample(p, coords.x.data[i], coords.y.data[i], fill)) }
+  Plane.new(coords.x.width, coords.x.height, out)
+}
+pub fn warp(p: Plane, t: Matrix, width: Int, height: Int, fill: F64) -> Result[Plane, String] {
+  remap(p, maps(t, width, height)?, fill)
+}
+
+pub struct Consensus { pub model: Matrix, pub inliers: Array[Int], pub rms: F64 }
+
+// Four non-collinear points define a projective frame. Scale the first three
+// columns so their sum projects onto point four. Use DLT only for refitting.
+fn frame(points: Array[m.Pair], dest: Bool) -> Result[Matrix, String] {
+  let xs = points.iter().map(fn(p: m.Pair) { if dest { p.u } else { p.x } }).collect()
+  let ys = points.iter().map(fn(p: m.Pair) { if dest { p.v } else { p.y } }).collect()
+  let basis = matrix([xs[0], xs[1], xs[2], ys[0], ys[1], ys[2], 1.0, 1.0, 1.0])?
+  let a = inverse(basis)?.data
+  let mut weights: Array[F64] = []
+  for i in 0..<3 { weights = weights.push(a[3 * i] * xs[3] + a[3 * i + 1] * ys[3] + a[3 * i + 2]) }
+  let mut data: Array[F64] = []
+  for i in 0..<9 { data = data.push(basis.data[i] * weights[i % 3]) }
+  matrix(data)
+}
+
+fn candidate(points: Array[m.Pair]) -> Result[Matrix, String] {
+  compose(inverse(frame(points, false)?)?, frame(points, true)?)
+}
+fn score(t: Matrix, data: Array[m.Pair], tolerance: F64) -> Consensus {
+  let mut ids: Array[Int] = []
+  let mut sum = 0.0
+  for i in 0..<data.len() {
+    let p = data[i]
+    if let Ok(q) = project(t, p.x, p.y) {
+      let err = (p.u - q.0).hypot(p.v - q.1)
+      if err <= tolerance { ids = ids.push(i)
+        sum += err * err
+      }
+    }
+  }
+  Consensus { model: t, inliers: ids, rms: (sum / ids.len().max(1).to_f64()).sqrt() }
+}
+fn better(a: Consensus, b: Consensus) -> Bool {
+  a.inliers.len() > b.inliers.len() || (a.inliers.len() == b.inliers.len() && a.rms < b.rms)
+}
+
+/// Four-point RANSAC with forward reprojection error in destination pixels.
+pub fn robust_homography(data: Array[m.Pair], tolerance: F64, trials: Int, seed: Int) -> Result[Consensus, String] {
+  let n = data.len()
+  if n < 4 || !(tolerance > 0.0 && tolerance.is_finite()) || trials < 1 {
+    return Err("invalid homography estimation settings")
+  }
+  for p in data {
+    for x in [p.x, p.y, p.u, p.v] { if !x.is_finite() {
+      return Err("invalid coordinate")
+    }
+    }
+  }
+  let mut state = (seed % 2147483646 + 2147483646) % 2147483646 + 1
+  let mut best = Consensus { model: translation(0.0, 0.0)?, inliers: [], rms: 0.0 }
+  for iter in 0..<trials {
+    let mut sample_points: Array[m.Pair] = []
+    let mut ids: Array[Int] = []
+    for k in 0..<4 {
+      state = (state * 48271) % 2147483647
+      let mut idx = state % (n - k)
+      for used in ids.sorted() { if used <= idx { idx += 1 } }
+      ids = ids.push(idx)
+      sample_points = sample_points.push(data[idx])
+    }
+    if let Ok(h) = candidate(sample_points) {
+      let c = score(h, data, tolerance)
+      if better(c, best) { best = c }
+      if best.inliers.len() == n { break }
+    }
+  }
+  if best.inliers.len() < 4 {
+    return Err("no projective consensus")
+  }
+  let mut subset: Array[m.Pair] = []
+  for i in best.inliers { subset = subset.push(data[i]) }
+  if let Ok(h) = homography(subset) {
+    let updated = score(h, data, tolerance)
+    if better(updated, best) { best = updated }
+  }
+  Ok(best)
+}

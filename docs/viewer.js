@@ -114,3 +114,50 @@ function matchingDemo() {
   show(2)
 }
 matchingDemo()
+
+// The Shiki sample supplies the registered image. This view only colors
+// agreements and differences; the metrics use unquantized input values.
+function alignmentDemo() {
+  const { registration: r, frames } = gallery
+  const root = document.querySelector('#alignment')
+  const ctx = root.querySelector('canvas').getContext('2d')
+  const buttons = root.querySelectorAll('button')
+  const [base, moving, aligned] = [...frames, r.aligned].map(s =>
+    Uint8Array.from(atob(s), c => c.charCodeAt(0)))
+  const labels = [
+    '白は一致、緑は基準画像、青は比較画像',
+    '補正後はリングだけに差が残ります',
+    '左は移動後の画像、右は位置を戻した画像',
+    '基準画像は左右共通です'
+  ]
+  function show(mode) {
+    const output = ctx.createImageData(168, 64)
+    for (const [side, image] of [moving, aligned].entries()) {
+      image.forEach((value, i) => {
+        const a = Math.max(0, base[i] - 8) / 247
+        const b = Math.max(0, value - 8) / 247
+        let shared = Math.min(a,b)
+        let green = a - shared, blue = b - shared
+        if (mode === 1) shared = 0
+        if (mode >= 2) {
+          shared = mode === 2 ? b : a
+          green = blue = 0
+        }
+        const rgb = [16,22,37].map((v, c) => v + (245-v)*shared +
+          (palette[1][c]-v)*green + (palette[2][c]-v)*blue)
+        const offset = Math.floor(i / 80)*168 + i%80 + side*88
+        output.data.set([...rgb,255], 4*offset)
+      })
+    }
+    ctx.putImageData(output,0,0)
+    buttons.forEach((b,i) => b.setAttribute('aria-pressed', i===mode))
+    root.querySelector('figcaption').textContent = labels[mode]
+  }
+  document.querySelector('#error-value').textContent =
+    r.before.toFixed(4) + ' → ' + r.after.toFixed(4)
+  document.querySelector('#overlap').textContent =
+    r.overlap.toLocaleString('ja-JP') + ' 画素 ・ ' + ((1-r.after/r.before)*100).toFixed(1) + '% 減少'
+  buttons.forEach((b,i) => b.addEventListener('click',()=>show(i)))
+  show(0)
+}
+alignmentDemo()

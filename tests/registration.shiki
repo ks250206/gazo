@@ -1,0 +1,187 @@
+import gazo.camera as cam
+import gazo.flow as flow
+import gazo.contour as ct
+import gazo.registration as reg
+import std.math
+import gazo as g
+import gazo.transform as t
+import gazo.matching as m
+import gazo.edit as e
+
+fn pairs(h: t.Matrix) -> Result[Array[m.Pair], String] {
+  let mut out: Array[m.Pair] = []
+  for x in [0.0, 120.0, 320.0] {
+    for y in [0.0, 240.0] {
+      let (u, v) = t.project(h, x, y)?
+      out = out.push(m.Pair { x, y, u, v })
+    }
+  }
+  Ok(out)
+}
+
+@test fn fitting() -> Result[Unit, String] {
+  let a = t.matrix([1.2, -0.3, 100.0, 0.1, 0.9, 8.0, 0.0, 0.0, 1.0])?
+  let h = t.matrix([1.2, -0.3, 100.0, 0.1, 0.9, 8.0, 0.001, -0.0004, 1.0])?
+  for model in [a, h] {
+    let data = pairs(model)?
+    let est = if a == model { t.affine(data)? } else { t.homography(data)? }
+    for i in 0..<9 {
+      assert (est.data[i] - model.data[i]).abs() < 1e-7
+    }
+    let back = t.compose(model, t.inverse(est)?)?
+    let (x, y) = t.project(back, 30.0, 15.0)?
+    assert (x - 30.0).abs() + (y - 15.0).abs() < 1e-7
+  }
+  let line = (0..<5).map(fn(i: Int) { m.Pair { x: i.to_f64(), y: 1.0, u: i.to_f64(), v: 0.0 } }).collect()
+  assert t.affine(line).is_err() && t.homography(line).is_err()
+  Ok(())
+}
+@test fn remapping() -> Result[Unit, String] {
+  let p = g.Plane.new(3, 1, [1.0, 2.0, 3.0])?
+  let shift = t.translation(0.5, 0.0)?
+  assert t.warp(p, shift, 4, 1, 0.0)?.data == [0.5, 1.5, 2.5, 1.5]
+  let rgb = g.rgb(2, 1, [0, 1, 2, 100, 101, 102])?
+  let maps = t.maps(shift, 2, 1)?
+  assert e.remap(rgb, maps, e.Bilinear, e.Edge)?.pixels == [0, 1, 2, 50, 51, 52]
+  assert t.matrix(Array.filled(9, 0.0)).is_err()
+  assert t.maps(shift, 0, 1).is_err()
+  Ok(())
+}
+
+fn pulse(x: F64, n: Int) -> F64 {
+  let mut v = 1.0
+  for i in 1..=(n / 2) { v += 2.0 * (math.tau() * x * i.to_f64() / n.to_f64()).cos() }
+  v / n.to_f64()
+}
+fn signal(dx: F64, dy: F64) -> Result[g.Plane, String] {
+  let mut data: Array[F64] = []
+  for y in 0..<11 {
+    for x in 0..<15 {
+      data = data.push(pulse(x.to_f64() - dx, 15) * pulse(y.to_f64() - dy, 11))
+    }
+  }
+  g.Plane.new(15, 11, data)
+}
+@test fn fractional() -> Result[Unit, String] {
+  let refimg = signal(0.0, 0.0)?
+  let shift = reg.phase_correlation(refimg, signal(-2.25, 1.5)?, 8)?
+  assert shift.dx == -2.25 && shift.dy == 1.5 && shift.peak > 0.999
+  let coarse = reg.phase_correlation(refimg, signal(2.0, -3.0)?, 1)?
+  assert coarse.dx == 2.0 && coarse.dy == -3.0
+  assert reg.phase_correlation(refimg, g.Plane.new(15, 11, Array.filled(165, 1.0))?, 1).is_err()
+  Ok(())
+}
+@test fn panorama() -> Result[Unit, String] {
+  let a = g.Plane.new(3, 1, [2.0, 3.0, 4.0])?
+  let b = g.Plane.new(3, 1, [0.0, 1.0, 2.0])?
+  let pano = reg.stitch(a, b, t.translation(-2.0, 0.0)?, 5)?
+  assert pano.origin_x == -2 && pano.overlap == 1 && pano.valid.data[0]
+  assert pano.image.data == [0.0, 1.0, 2.0, 3.0, 4.0]
+  assert reg.stitch(a, b, t.translation(100.0, 0.0)?, 10).is_err()
+  Ok(())
+}
+
+@test fn tracking() -> Result[Unit, String] {
+  let mut data: Array[F64] = []
+  for y in 0..<48 {
+    for x in 0..<48 {
+      let dx = x - 24
+      let dy = y - 24
+      data = data.push((-(dx * dx + 2 * dy * dy).to_f64() / 18.0).exp())
+    }
+  }
+  let a = g.Plane.new(48, 48, data)?
+  let b = t.warp(a, t.translation(4.0, -3.0)?, 48, 48, 0.0)?
+  let pt = ct.Point { x: 24.0, y: 24.0 }
+  let tracks = flow.lucas_kanade(a, b, [pt, ct.Point { x: 1.0, y: 1.0 }], 4, 3, 20)?
+  let good = tracks[0].unwrap()
+  assert (good.end.x - 28.0).abs() < 0.01 && (good.end.y - 21.0).abs() < 0.01 && good.rms < 1e-4
+  assert tracks[1] == None
+  let blank = g.Plane.new(48, 48, Array.filled(2304, 1.0))?
+  assert flow.lucas_kanade(blank, blank, [pt], 3, 1, 5)?[0] == None
+  Ok(())
+}
+
+fn board(rx: F64, ry: F64) -> Array[m.Pair] {
+  let mut points: Array[m.Pair] = []
+  for y in [-1.0, 0.0, 1.0] {
+    for x in [-1.0, 0.0, 1.0] {
+      let a = ry.cos() * x + ry.sin() * rx.sin() * y
+      let b = rx.cos() * y
+      let z = 5.0 - ry.sin() * x + ry.cos() * rx.sin() * y
+      points = points.push(m.Pair { x, y, u: 320.0 + (800.0 * a + 1.5 * b) / z, v: 240.0 + 820.0 * b / z })
+    }
+  }
+  points
+}
+
+@test fn calibration() -> Result[Unit, String] {
+  let k = cam.calibrate([board(0.1, 0.2), board(-0.4, 0.1), board(0.5, -0.6), board(0.0, 0.4)])?
+  assert (k.fx - 800.0).abs() < 1e-4 && (k.fy - 820.0).abs() < 1e-4
+  assert (k.cx - 320.0).abs() < 1e-4 && (k.cy - 240.0).abs() < 1e-4 && (k.skew - 1.5).abs() < 1e-4
+  let front = board(0.0, 0.0)
+  assert cam.calibrate([front, front, front]).is_err()
+  Ok(())
+}
+
+@test fn lens() -> Result[Unit, String] {
+  let k = cam.Intrinsics { fx: 700.0, fy: 710.0, cx: 300.0, cy: 200.0, skew: 0.0 }
+  let d = cam.Distortion { k1: -0.25, k2: 0.04, p1: 0.003, p2: -0.005, k3: 0.001 }
+  let mut samples: Array[m.Pair] = []
+  for x in [0.0, 100.0, 300.0, 500.0, 640.0] {
+    for y in [0.0, 100.0, 400.0] {
+      let q = cam.distort(k, d, ct.Point { x, y })?
+      let r = cam.undistort_point(k, d, q)?
+      assert (x - r.x).hypot(y - r.y) < 1e-7
+      samples = samples.push(m.Pair { x, y, u: q.x, v: q.y })
+    }
+  }
+  let fit = cam.fit_distortion(k, samples)?
+  assert (fit.k1 - d.k1).abs() < 1e-8 && (fit.k3 - d.k3).abs() < 1e-8 && (fit.p2 - d.p2).abs() < 1e-8
+  let maps = cam.undistort_maps(k, d, 3, 2)?
+  assert maps.x.data[0] == samples[0].u && maps.y.data[0] == samples[0].v
+  Ok(())
+}
+
+@test fn reject_outliers() -> Result[Unit, String] {
+  let h = t.matrix([0.75, 0.2, 30.0, 0.15, 1.2, -11.0, 0.0009, -0.0007, 1.0])?
+  let data = pairs(h)?.push(m.Pair { x: 30.0, y: 1.0, u: 0.0, v: 600.0 }).push(m.Pair { x: 3.0, y: 55.0, u: 27.0, v: 3.0 })
+  let result = t.robust_homography(data, 0.1, 60, 3)?
+  assert result.inliers == [0, 1, 2, 3, 4, 5] && result.rms < 1e-7
+  let bad = Array.filled(5, data[0])
+  assert t.robust_homography(bad, 1.0, 5, 5).is_err()
+  Ok(())
+}
+@test fn composite() -> Result[Unit, String] {
+  let a = g.rgb(2, 1, [0, 0, 0, 200, 0, 0])?
+  let b = g.rgb(2, 1, [0, 200, 0, 0, 0, 200])?
+  let pano = reg.stitch_rgb(a, b, t.translation(1.0, 0.0)?, 3)?
+  assert pano.image.pixels == [0, 0, 0, 100, 100, 0, 0, 0, 200] && pano.overlap == 1
+  let horizon = t.matrix([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, -2.0, 0.0, 1.0])?
+  assert reg.stitch_rgb(a, b, horizon, 100).is_err()
+  Ok(())
+}
+
+@test fn ambiguous_motion() -> Result[Unit, String] {
+  let stripes = g.Plane.new(12, 8, (0..<96).map(fn(i: Int) { (i % 12).to_f64() }).collect())?
+  assert reg.phase_correlation(stripes, stripes, 8).is_err()
+  assert reg.phase_correlation(stripes, stripes, 65).is_err()
+  let p = g.Plane.new(1, 1, [1.0])?
+  let q = g.Plane.new(2, 1, [1.0, 2.0])?
+  assert t.remap(p, t.Maps { x: p, y: q }, 0.0).is_err()
+  let horizon = t.matrix([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0, 1.0])?
+  assert t.project(horizon, 1.0, 0.0).is_err() && t.inverse(horizon).is_ok()
+  Ok(())
+}
+
+@test fn calibrated_remap() -> Result[Unit, String] {
+  let camera = cam.Intrinsics { fx: 10.0, fy: 15.0, cx: 1.0, cy: 1.0, skew: 0.0 }
+  let clear = cam.Distortion { k1: 0.0, k2: 0.0, k3: 0.0, p1: 0.0, p2: 0.0 }
+  let original = g.rgb(2, 2, [0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 220])?
+  let coords = cam.undistort_maps(camera, clear, 2, 2)?
+  assert e.remap(original, coords, e.Bilinear, e.Constant(0))? == original
+  assert cam.fit_distortion(camera, []).is_err()
+  let bad = cam.Intrinsics { fx: 0.0, ..camera }
+  assert cam.undistort_maps(bad, clear, 2, 2).is_err()
+  Ok(())
+}

@@ -1,4 +1,5 @@
 import gazo as g
+import gazo.transform as t
 import gazo.descriptor as desc
 import gazo.matching as m
 
@@ -41,10 +42,30 @@ fn main() -> Result[Unit, String] effects { Console } {
   let c = m.ransac(pairs, 1.0, 200, 42)?
   assert c.inliers.len() >= 6 && c.inliers.len() < pairs.len()
   assert (c.model.tx - 6.0).abs() < 1e-6 && (c.model.ty - 4.0).abs() < 1e-6
+  // Estimate maps A to B. Invert once to place the second image back on A.
+  let forward = t.similarity(c.model)?
+  let aligned = t.warp(b, t.inverse(forward)?, a.width, a.height, 0.03)?
+  let mut before = 0.0
+  let mut after = 0.0
+  let mut n = 0
+  for y in 0..<a.height {
+    for x in 0..<a.width {
+      let (u, v) = t.project(forward, x.to_f64(), y.to_f64())?
+      if u >= 0.0 && u <= (b.width - 1).to_f64() && v >= 0.0 && v <= (b.height - 1).to_f64() {
+        let i = y * a.width + x
+        before += (b.data[i] - a.data[i]).abs()
+        after += (aligned.data[i] - a.data[i]).abs()
+        n += 1
+      }
+    }
+  }
+  assert n > 0 && after < before
   println(a.data)
   println(b.data)
   println([c.model.a, c.model.b, c.model.tx, c.model.ty, c.rms])
   println(c.inliers)
+  println(aligned.data)
+  println([before / n.to_f64(), after / n.to_f64(), n.to_f64()])
   for q in pairs { println([q.x, q.y, q.u, q.v]) }
   Ok(())
 }

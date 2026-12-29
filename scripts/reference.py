@@ -17,6 +17,9 @@ import gazo.segmentation as s
 import gazo.measure as measure
 import gazo.texture as texture
 import gazo.matching as matching
+import gazo.camera as cam
+import gazo.contour as ct
+import gazo.transform as geo
 
 fn near(actual:Array[F64],expected:Array[F64],tolerance:F64) {
   assert actual.len()==expected.len()
@@ -64,4 +67,32 @@ scores=cv2.matchTemplate(texture.astype(np.float32)/2,patch,cv2.TM_CCOEFF_NORMED
 _,score,_,(x,y)=cv2.minMaxLoc(scores)
 print(f"  let hit=matching.template(p,g.Plane.new(3,2,{array(patch)})?)?")
 print(f"  assert hit.x=={x} && hit.y=={y} && (hit.score-({score})).abs()<1e-6")
+print("  Ok(())\n}")
+
+# Geometric oracles use pixel-center coordinates and normalized lens distortion.
+intrinsics=np.array([[490.,0.,321.],[0.,500.,237.],[0.,0.,1.]])
+distortion=np.array([-0.13,0.031,0.003,-0.006,0.012])
+points=np.array([[0.,0.],[100.,50.],[511.,350.],[620.,460.]])
+xyz=np.c_[(points-intrinsics[:2,2])/[490.,500.],np.ones(len(points))]
+projected,_=cv2.projectPoints(xyz,np.zeros(3),np.zeros(3),intrinsics,distortion)
+matrix=np.array([[1.,0.1,40.],[-0.2,0.86,75.],[0.0006,-0.0005,1.]])
+warped=cv2.perspectiveTransform(points[None,:,:],matrix)
+print("""
+@test fn geometry_reference() -> Result[Unit,String] {
+  let k=cam.Intrinsics{fx:490.0,fy:500.0,cx:321.0,cy:237.0,skew:0.0}
+  let d=cam.Distortion{k1: -0.13,k2:0.031,p1:0.003,p2: -0.006,k3:0.012}
+  let mut distorted:Array[F64]=[]
+  let mut mapped:Array[F64]=[]""")
+print(f"  let h=geo.matrix({array(matrix)})?")
+print(f"  let points={array(points)}")
+print("""  for i in 0..<4 {
+    let x=points[2*i]
+    let y=points[2*i+1]
+    let p=cam.distort(k,d,ct.Point{x,y})?
+    distorted=distorted.push(p.x).push(p.y)
+    let q=geo.project(h,x,y)?
+    mapped=mapped.push(q.0).push(q.1)
+  }""")
+compare("distorted",projected)
+compare("mapped",warped)
 print("  Ok(())\n}")
