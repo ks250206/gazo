@@ -1,0 +1,209 @@
+import raster.{Plane}
+import std.fft
+import std.linalg as la
+
+fn pixel(p: Plane, x: Int, y: Int) -> F64 {
+  p.data[y.max(0).min(p.height - 1) * p.width + x.max(0).min(p.width - 1)]
+}
+
+pub fn nonlocal_means(p: Plane, patch: Int, search: Int, h: F64) -> Result[Plane, String] {
+  if patch < 0 || patch > 16 || search < 1 || search > 64 || !(h > 0.0 && h.is_finite()) {
+    return Err("invalid patch or search settings")
+  }
+  let mut out: Array[F64] = []
+  for i in 0..<p.data.len() {
+    let x = i % p.width
+    let y = i / p.width
+    let mut sum = 0.0
+    let mut weight = 0.0
+    for v in (y - search).max(0)..=(y + search).min(p.height - 1) {
+      for u in (x - search).max(0)..=(x + search).min(p.width - 1) {
+        let mut error = 0.0
+        for dy in (-patch)..=patch {
+          for dx in (-patch)..=patch {
+            let d = (pixel(p, x + dx, y + dy) - pixel(p, u + dx, v + dy)) / h
+            error += d * d
+          }
+        }
+        let a = (-error / ((2 * patch + 1) * (2 * patch + 1)).to_f64()).exp()
+        sum += a * pixel(p, u, v)
+        weight += a
+      }
+    }
+    out = out.push(sum / weight)
+  }
+  Plane.new(p.width, p.height, out)
+}
+
+/// Primal-dual minimization of isotropic TV plus squared data error.
+pub fn total_variation(p: Plane, weight: F64, steps: Int) -> Result[Plane, String] {
+  if !(weight > 0.0 && weight.is_finite()) || steps < 1 {
+    return Err("invalid weight or iterations")
+  }
+  let n = p.data.len()
+  let w = p.width
+  let mut px = Array.filled(n, 0.0)
+  let mut py = px
+  let mut u = p.data
+  let mut bar = u
+  for k in 0..<steps {
+    for i in 0..<n {
+      let x = px[i] + (if i % w + 1 < w { 0.25 * (bar[i + 1] - bar[i]) } else { 0.0 })
+      let y = py[i] + (if i + w < n { 0.25 * (bar[i + w] - bar[i]) } else { 0.0 })
+      let norm = (x.hypot(y) / weight).max(1.0)
+      px[i] = x / norm
+      py[i] = y / norm
+    }
+    for i in 0..<n {
+      let div = px[i] + py[i] - (if i % w > 0 { px[i - 1] } else { 0.0 }) - (if i >= w { py[i - w] } else { 0.0 })
+      let v = (u[i] + 0.25 * (div + p.data[i])) / 1.25
+      bar[i] = 2.0 * v - u[i]
+      u[i] = v
+    }
+  }
+  Plane.new(w, p.height, u)
+}
+
+/// Lower spherical envelope, radius in pixels and height in intensity units.
+pub fn rolling_ball(p: Plane, r: Int, height: F64) -> Result[Plane, String] {
+  if r < 1 || r > 1024 || !(height > 0.0 && height.is_finite()) {
+    return Err("invalid ball")
+  }
+  let mut out: Array[F64] = []
+  for i in 0..<p.data.len() {
+    let mut z = p.data[i]
+    for y in (-r)..=r {
+      for x in (-r)..=r {
+        let q = x * x + y * y
+        if q <= r * r {
+          let rise = height * (1.0 - (1.0 - q.to_f64() / (r * r).to_f64()).sqrt())
+          z = z.min(pixel(p, i % p.width + x, i / p.width + y) + rise)
+        }
+      }
+    }
+    out = out.push(z)
+  }
+  Plane.new(p.width, p.height, out)
+}
+
+fn terms(i: Int, p: Plane, degree: Int) -> Array[F64] {
+  let x = (i % p.width).to_f64() / p.width.to_f64()
+  let y = (i / p.width).to_f64() / p.height.to_f64()
+  if degree == 1 { [1.0, x, y] } else { [1.0, x, y, x * x, x * y, y * y] }
+}
+/// Least squares fit of a plane or full quadratic surface.
+pub fn background(p: Plane, degree: Int) -> Result[Plane, String] {
+  if degree != 1 && degree != 2 {
+    return Err("expected degree 1 or 2")
+  }
+  let n = terms(0, p, degree).len()
+  let mut a = Array.filled(n * n, 0.0)
+  let mut b = Array.filled(n, 0.0)
+  for i in 0..<p.data.len() {
+    let t = terms(i, p, degree)
+    for j in 0..<n {
+      b[j] = b[j] + t[j] * p.data[i]
+      for k in 0..<n { a[j * n + k] = a[j * n + k] + t[j] * t[k] }
+    }
+  }
+  let fit = la.solve(la.from_flat(n, n, a)?, b)?
+  let mut out: Array[F64] = []
+  for i in 0..<p.data.len() {
+    let t = terms(i, p, degree)
+    let mut sum = 0.0
+    for j in 0..<n { sum += fit[j] * t[j] }
+    out = out.push(sum)
+  }
+  Plane.new(p.width, p.height, out)
+}
+
+fn kernel(p: Plane, psf: Plane) -> Result[Plane, String] {
+  if psf.width % 2 == 0 || psf.height % 2 == 0 || psf.width > p.width || psf.height > p.height {
+    return Err("expected odd kernel fitting image")
+  }
+  let mut total = 0.0
+  for v in psf.data { if v < 0.0 {
+    return Err("negative PSF")
+  }
+    total += v
+  }
+  if !(total > 0.0 && total.is_finite()) {
+    return Err("invalid PSF sum")
+  }
+  Plane.new(psf.width, psf.height, psf.data.iter().map(fn(x: F64) { x / total }).collect())
+}
+
+fn convolve(p: Plane, k: Plane, sign: Int) -> Result[Plane, String] {
+  let mut out: Array[F64] = []
+  for i in 0..<p.data.len() {
+    let mut sum = 0.0
+    for j in 0..<k.data.len() {
+      let x = (p.width + i % p.width + sign * (j % k.width - k.width / 2)) % p.width
+      let y = (p.height + i / p.width + sign * (j / k.width - k.height / 2)) % p.height
+      sum += k.data[j] * p.data[y * p.width + x]
+    }
+    out = out.push(sum)
+  }
+  Plane.new(p.width, p.height, out)
+}
+
+pub fn richardson_lucy(p: Plane, psf: Plane, steps: Int) -> Result[Plane, String] {
+  let k = kernel(p, psf)?
+  if steps < 1 {
+    return Err("expected positive iterations")
+  }
+  for v in p.data { if v < 0.0 {
+    return Err("negative intensity")
+  }
+  }
+  let mut u = Plane.new(p.width, p.height, Array.filled(p.data.len(), 1.0))?
+  for iter in 0..<steps {
+    let pred = convolve(u, k, -1)?
+    let ratio = Plane.new(p.width, p.height, (0..<p.data.len()).map(fn(i: Int) { p.data[i] / pred.data[i].max(1e-15) }).collect())?
+    let corr = convolve(ratio, k, 1)?
+    let mut out: Array[F64] = []
+    for i in 0..<p.data.len() { out = out.push(u.data[i] * corr.data[i]) }
+    u = Plane.new(p.width, p.height, out)?
+  }
+  Ok(u)
+}
+
+fn spectrum(p: Plane) -> Result[Array[Array[Complex[F64]]], String] {
+  let mut rows: Array[Array[Complex[F64]]] = []
+  for y in 0..<p.height {
+    let mut row: Array[Complex[F64]] = []
+    for x in 0..<p.width { row = row.push(Complex(p.data[y * p.width + x], 0.0)) }
+    rows = rows.push(row)
+  }
+  fft.fft2(rows)
+}
+
+/// Frequency domain Wiener deconvolution with periodic boundaries and constant noise/signal ratio.
+pub fn wiener(p: Plane, psf: Plane, noise: F64) -> Result[Plane, String] {
+  if !(noise > 0.0 && noise.is_finite()) {
+    return Err("expected positive noise ratio")
+  }
+  let k = kernel(p, psf)?
+  let mut pad = Array.filled(p.data.len(), 0.0)
+  for i in 0..<k.data.len() {
+    let x = (p.width + i % k.width - k.width / 2) % p.width
+    let y = (p.height + i / k.width - k.height / 2) % p.height
+    pad[y * p.width + x] = k.data[i]
+  }
+  let h = spectrum(Plane.new(p.width, p.height, pad)?)?
+  let f = spectrum(p)?
+  let mut rows: Array[Array[Complex[F64]]] = []
+  for y in 0..<p.height {
+    let mut row: Array[Complex[F64]] = []
+    for x in 0..<p.width {
+      let z = h[y][x]
+      row = row.push(f[y][x] * z.conj() / Complex((z * z.conj()).real() + noise, 0.0))
+    }
+    rows = rows.push(row)
+  }
+  let mut out: Array[F64] = []
+  for row in fft.ifft2(rows)? {
+    for v in row { out = out.push(v.real()) }
+  }
+  Plane.new(p.width, p.height, out)
+}

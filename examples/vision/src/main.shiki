@@ -1,0 +1,40 @@
+import gazo as g
+import gazo.filter as f
+import gazo.morphology as morph
+import gazo.segmentation as s
+import gazo.measure as m
+
+// A ring, a slanted bar and a disc with reproducible background speckles.
+fn sample() -> Result[g.Plane, String] {
+  let mut data: Array[F64] = []
+  for y in 0..<45 {
+    for x in 0..<80 {
+      let ring = (x - 15).to_f64().hypot((y - 22).to_f64())
+      let disc = (x - 64).to_f64().hypot((y - 22).to_f64())
+      let bar = (2 * x + y - 102).abs() <= 11 && (2 * y - x - 4).abs() <= 29
+      let fg = (ring >= 6.0 && ring <= 12.0) || bar || disc <= 10.0
+      let noise = ((x * 79 + y * 47 + x * y * 13) % 113).to_f64() / 1130.0
+      let base = if fg { 0.84 } else if (x * 17 + y * 23) % 157 == 0 { 0.97 } else { 0.03 }
+      data = data.push((base + noise).min(1.0))
+    }
+  }
+  g.Plane.new(80, 45, data)
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let field = sample()?
+  let edge = f.sobel(field)?
+  let mask = s.otsu(field)?
+  let cleaned = morph.remove_small(mask, 10, true)?
+  let ids = s.label(cleaned, true)?
+  let shapes = m.shapes(ids, Some(field), 1.0, 1.0)?
+  assert shapes.len() == 3
+  println(field.data)
+  println(edge.data)
+  println(mask.data)
+  println(ids.data)
+  for item in shapes {
+    println([item.region.id.to_f64(), item.region.area, item.bounds.max_feret, item.circularity, item.euler.to_f64()])
+  }
+  Ok(())
+}

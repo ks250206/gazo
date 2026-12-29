@@ -110,13 +110,12 @@ fn maxima(d: Array[Int], w: Int) -> Array[Int] {
   seeds
 }
 
-struct Entry { index: Int, level: Int, order: Int }
+struct Entry { index: Int, level: F64, order: Int }
 
 /// Flood the inverted distance map, with FIFO tie breaking at a common level.
 pub fn watershed(mask: Mask, markers: Option[Labels]) -> Result[Labels, String] {
   let d = squared(mask)
-  let n = d.len()
-  let mut ids = match markers {
+  let ids = match markers {
     Some(m) => {
       if m.width != mask.width || m.height != mask.height {
         return Err("marker size mismatch")
@@ -125,9 +124,24 @@ pub fn watershed(mask: Mask, markers: Option[Labels]) -> Result[Labels, String] 
     },
     None => maxima(d, mask.width),
   }
+  flood(mask, ids, d.iter().map(fn(x: Int) { x.to_f64() }).collect())
+}
+
+/// Low elevations flood first. Positive markers remain fixed and the mask
+/// restricts propagation. Each foreground component must contain a marker.
+pub fn watershed_on(elevation: Plane, mask: Mask, markers: Labels) -> Result[Labels, String] {
+  if mask.width != elevation.width || mask.height != elevation.height || mask.width != markers.width || mask.height != markers.height {
+    return Err("watershed size mismatch")
+  }
+  flood(mask, markers.data, elevation.data.iter().map(fn(x: F64) { -x }).collect())
+}
+
+fn flood(mask: Mask, initial: Array[Int], d: Array[F64]) -> Result[Labels, String] {
+  let n = d.len()
+  let mut ids = initial
   let mut seeds: Array[Entry] = []
   for i in 0..<n {
-    if ids[i] < 0 || ids[i] > n || (ids[i] > 0 && d[i] == 0) {
+    if ids[i] < 0 || ids[i] > n || (ids[i] > 0 && !mask.data[i]) {
       return Err("invalid marker")
     }
     if ids[i] > 0 { seeds = seeds.push(Entry { index: i, level: d[i], order: i }) }
@@ -138,16 +152,295 @@ pub fn watershed(mask: Mask, markers: Option[Labels]) -> Result[Labels, String] 
     let (e, rest) = heap.pop().unwrap()
     heap = rest
     for j in neighbors(e.index, mask.width, n) {
-      if d[j] == 0 || ids[j] != 0 { continue }
+      if !mask.data[j] || ids[j] != 0 { continue }
       ids[j] = ids[e.index]
       heap = heap.push(Entry { index: j, level: e.level.min(d[j]), order })
       order += 1
     }
   }
   for i in 0..<n {
-    if d[i] > 0 && ids[i] == 0 {
+    if mask.data[i] && ids[i] == 0 {
       return Err("missing marker in foreground component")
     }
   }
   Labels.new(mask.width, mask.height, ids)
+}
+
+pub enum Local { Niblack(F64), Sauvola(F64, F64) }
+/// Cropped window, population standard deviation, foreground strictly above threshold.
+pub fn adaptive(p: Plane, r: Int, method: Local) -> Result[Mask, String] {
+  if r < 1 || r > 4096 {
+    return Err("invalid radius")
+  }
+  let stride = p.width + 1
+  let mut a = Array.filled(stride * (p.height + 1), 0.0)
+  let mut b = a
+  for y in 0..<p.height {
+    let mut s = 0.0
+    let mut q = 0.0
+    for x in 0..<p.width {
+      let v = p.data[y * p.width + x]
+      s += v
+      q += v * v
+      let j = (y + 1) * stride + x + 1
+      a[j] = a[j - stride] + s
+      b[j] = b[j - stride] + q
+    }
+  }
+  let mut out: Array[Bool] = []
+  for i in 0..<p.data.len() {
+    let l = (i % p.width - r).max(0)
+    let u = (i % p.width + r + 1).min(p.width)
+    let t = (i / p.width - r).max(0)
+    let v = (i / p.width + r + 1).min(p.height)
+    let n = ((u - l) * (v - t)).to_f64()
+    let mean = (a[v * stride + u] - a[t * stride + u] - a[v * stride + l] + a[t * stride + l]) / n
+    let stddev = ((b[v * stride + u] - b[t * stride + u] - b[v * stride + l] + b[t * stride + l]) / n - mean * mean).max(0.0).sqrt()
+    let level = match method {
+      Niblack(k) => mean - k * stddev,
+      Sauvola(k, range_max) => {
+        if !(range_max > 0.0 && range_max.is_finite()) {
+          return Err("invalid scale")
+        }
+        mean * (1.0 + k * (stddev / range_max - 1.0))
+      },
+    }
+    if !level.is_finite() {
+      return Err("invalid local threshold")
+    }
+    out = out.push(p.data[i] > level)
+  }
+  Mask.new(p.width, p.height, out)
+}
+
+/// Maximum between-class variance by dynamic programming over occupied bins.
+pub fn multi_otsu(p: Plane, classes: Int) -> Result[Labels, String] {
+  if classes < 2 || classes > 256 {
+    return Err("invalid class count")
+  }
+  let mut lo = p.data[0]
+  let mut hi = lo
+  for x in p.data { lo = lo.min(x)
+    hi = hi.max(x)
+  }
+  if !(hi > lo && (hi - lo).is_finite()) {
+    return Err("invalid intensity range")
+  }
+  let mut hist = Array.filled(256, 0)
+  let mut bins: Array[Int] = []
+  for x in p.data {
+    let j = ((x - lo) / (hi - lo) * 255.0).round().to_int().unwrap()
+    hist[j] = hist[j] + 1
+    bins = bins.push(j)
+  }
+  let mut ranks = Array.filled(256, 0)
+  let mut count = [0.0]
+  let mut sum = [0.0]
+  for j in 0..<256 {
+    if hist[j] > 0 {
+      let k = count.len() - 1
+      ranks[j] = k
+      count = count.push(count[k] + hist[j].to_f64())
+      sum = sum.push(sum[k] + (hist[j] * j).to_f64())
+    }
+  }
+  let n = count.len()
+  if n <= classes {
+    return Err("too few distinct intensities")
+  }
+  let mut prev = Array.filled(n, -1.0)
+  prev[0] = 0.0
+  let mut back = Array.filled((classes + 1) * n, 0)
+  for c in 1..=classes {
+    let mut best = Array.filled(n, -1.0)
+    for j in c..<n {
+      for i in (c - 1)..<j {
+        if prev[i] < 0.0 { continue }
+        let t = sum[j] - sum[i]
+        let score = prev[i] + t * t / (count[j] - count[i])
+        if score > best[j] { best[j] = score
+          back[c * n + j] = i
+        }
+      }
+    }
+    prev = best
+  }
+  let mut end = n - 1
+  let mut group = Array.filled(n, 0)
+  for k in 0..<classes {
+    let c = classes - k
+    let start = back[c * n + end]
+    for j in start..<end { group[j] = c }
+    end = start
+  }
+  let mut out: Array[Int] = []
+  for j in bins { out = out.push(group[ranks[j]]) }
+  Labels.new(p.width, p.height, out)
+}
+
+pub fn grow(p: Plane, x: Int, y: Int, tolerance: F64) -> Result[Mask, String] {
+  if x < 0 || y < 0 || x >= p.width || y >= p.height || tolerance < 0.0 || !tolerance.is_finite() {
+    return Err("invalid seed or tolerance")
+  }
+  let start = y * p.width + x
+  let mut seen = Array.filled(p.data.len(), false)
+  let mut queue = [start]
+  seen[start] = true
+  let mut head = 0
+  while head < queue.len() {
+    for j in neighbors(queue[head], p.width, p.data.len()) {
+      if !seen[j] && (p.data[j] - p.data[start]).abs() <= tolerance {
+        queue = queue.push(j)
+        seen[j] = true
+      }
+    }
+    head += 1
+  }
+  Mask.new(p.width, p.height, seen)
+}
+
+/// Binary random walker. Fixed 1/2 seeds; solve the weighted Laplace equation by Gauss-Seidel.
+pub fn random_walker(p: Plane, markers: Labels, beta: F64, steps: Int) -> Result[Plane, String] {
+  if markers.width != p.width || markers.height != p.height || beta < 0.0 || !beta.is_finite() || steps < 1 {
+    return Err("invalid walker settings")
+  }
+  let mut prob = Array.filled(p.data.len(), 0.5)
+  let mut one = false
+  let mut two = false
+  for i in 0..<prob.len() {
+    let k = markers.data[i]
+    if k == 1 { one = true
+      prob[i] = 0.0
+    } else if k == 2 { two = true
+      prob[i] = 1.0
+    } else if k != 0 {
+      return Err("expected labels 0, 1 or 2")
+    }
+  }
+  if !one || !two {
+    return Err("both seed classes required")
+  }
+  for iter in 0..<steps {
+    let mut change = 0.0
+    for i in 0..<prob.len() {
+      if markers.data[i] > 0 { continue }
+      let mut total = 0.0
+      let mut sum = 0.0
+      for j in neighbors(i, p.width, prob.len()) {
+        let d = p.data[i] - p.data[j]
+        let w = (-beta * d * d).exp().max(1e-12)
+        total += w
+        sum += w * prob[j]
+      }
+      change = change.max((prob[i] - sum / total).abs())
+      prob[i] = sum / total
+    }
+    if change < 1e-8 { break }
+  }
+  Plane.new(p.width, p.height, prob)
+}
+
+/// Grayscale SLIC. Localized k-means with spatial distance normalized by grid spacing.
+pub fn slic(p: Plane, spacing: Int, compactness: F64, steps: Int) -> Result[Labels, String] {
+  if spacing < 1 || spacing > p.width.max(p.height) || !(compactness > 0.0 && compactness.is_finite()) || steps < 1 {
+    return Err("invalid SLIC settings")
+  }
+  let mut xs: Array[F64] = []
+  let mut ys: Array[F64] = []
+  let mut gray: Array[F64] = []
+  for row in 0..<((p.height + spacing - 1) / spacing) {
+    for col in 0..<((p.width + spacing - 1) / spacing) {
+      let x = (col * spacing + spacing / 2).min(p.width - 1)
+      let y = (row * spacing + spacing / 2).min(p.height - 1)
+      xs = xs.push(x.to_f64())
+      ys = ys.push(y.to_f64())
+      gray = gray.push(p.data[y * p.width + x])
+    }
+  }
+  let mut labels = Array.filled(p.data.len(), 0)
+  let scale = compactness / spacing.to_f64()
+  for iter in 0..<steps {
+    let mut cost = Array.filled(labels.len(), -1.0)
+    for k in 0..<xs.len() {
+      let cx = xs[k].round().to_int().unwrap()
+      let cy = ys[k].round().to_int().unwrap()
+      for y in (cy - spacing).max(0)..=(cy + spacing).min(p.height - 1) {
+        for x in (cx - spacing).max(0)..=(cx + spacing).min(p.width - 1) {
+          let i = y * p.width + x
+          let d = p.data[i] - gray[k]
+          let dx = (x.to_f64() - xs[k]) * scale
+          let dy = (y.to_f64() - ys[k]) * scale
+          let score = d * d + dx * dx + dy * dy
+          if cost[i] < 0.0 || score < cost[i] {
+            labels[i] = k + 1
+            cost[i] = score
+          }
+        }
+      }
+    }
+    let mut n = Array.filled(xs.len(), 0.0)
+    let mut sx = n
+    let mut sy = n
+    let mut sv = n
+    for i in 0..<labels.len() {
+      let k = labels[i] - 1
+      n[k] = n[k] + 1.0
+      sx[k] = sx[k] + (i % p.width).to_f64()
+      sy[k] = sy[k] + (i / p.width).to_f64()
+      sv[k] = sv[k] + p.data[i]
+    }
+    for k in 0..<xs.len() {
+      if n[k] > 0.0 {
+        xs[k] = sx[k] / n[k]
+        ys[k] = sy[k] / n[k]
+        gray[k] = sv[k] / n[k]
+      }
+    }
+  }
+  Labels.new(p.width, p.height, labels)
+}
+
+/// Discrete two-phase Chan-Vese energy. Alternate class means and boundary updates.
+pub fn chan_vese(p: Plane, initial: Mask, penalty: F64, steps: Int) -> Result[Mask, String] {
+  if initial.width != p.width || initial.height != p.height || penalty < 0.0 || !penalty.is_finite() || steps < 1 {
+    return Err("invalid contour settings")
+  }
+  let mut bits = initial.data
+  for iter in 0..<steps {
+    let mut on = 0.0
+    let mut off = 0.0
+    let mut count = 0
+    for i in 0..<bits.len() {
+      if bits[i] { count += 1
+        on += p.data[i]
+      } else { off += p.data[i] }
+    }
+    if count == 0 || count == bits.len() {
+      if iter == 0 {
+        return Err("expected two regions")
+      }
+      break
+    }
+    let fg = on / count.to_f64()
+    let bg = off / (bits.len() - count).to_f64()
+    let mut changed = false
+    for i in 0..<bits.len() {
+      let mut delta = 0.0
+      let mut boundary = false
+      for j in neighbors(i, p.width, bits.len()) {
+        if bits[i] != bits[j] { boundary = true }
+        delta += if bits[j] { -penalty } else { penalty }
+      }
+      if !boundary { continue }
+      let a = p.data[i] - fg
+      let b = p.data[i] - bg
+      let diff = a * a - b * b + delta
+      if (bits[i] && diff > 0.0) || (!bits[i] && diff < 0.0) {
+        bits[i] = !bits[i]
+        changed = true
+      }
+    }
+    if !changed { break }
+  }
+  Mask.new(p.width, p.height, bits)
 }

@@ -1,0 +1,124 @@
+import std.image as im
+import std.bytes
+
+pub enum Space { RGB, HSV, HSL, XYZ, Lab, YCbCr }
+pub struct Channels {
+  pub width: Int, pub height: Int, pub space: Space, pub data: Array[F64],
+}
+
+fn linear(x: F64) -> F64 {
+  if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
+}
+fn gamma_encode(x: F64) -> F64 {
+  if x <= 0.0031308 { 12.92 * x } else { 1.055 * x.pow(1.0 / 2.4) - 0.055 }
+}
+fn lab_f(x: F64) -> F64 {
+  if x > 216.0 / 24389.0 { x.pow(1.0 / 3.0) } else { (24389.0 / 27.0 * x + 16.0) / 116.0 }
+}
+fn inv_lab(x: F64) -> F64 {
+  if x > 6.0 / 29.0 { x * x * x } else { (116.0 * x - 16.0) * 27.0 / 24389.0 }
+}
+
+fn convert(r: F64, g: F64, b: F64, s: Space) -> (F64, F64, F64) {
+  if s == RGB {
+    return (r, g, b)
+  }
+  if s == YCbCr {
+    let y = 0.299 * r + 0.587 * g + 0.114 * b
+    return (y, 0.5 + (b - y) / 1.772, 0.5 + (r - y) / 1.402)
+  }
+  if s == HSV || s == HSL {
+    let hi = r.max(g).max(b)
+    let lo = r.min(g).min(b)
+    let d = hi - lo
+    if d == 0.0 {
+      return (0.0, 0.0, hi)
+    }
+    let h = if hi == r { (g - b) / d } else if hi == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 }
+    let hue = 60.0 * (if h < 0.0 { h + 6.0 } else { h })
+    if s == HSV {
+      return (hue, d / hi, hi)
+    }
+    return (hue, d / (1.0 - (hi + lo - 1.0).abs()), (hi + lo) / 2.0)
+  }
+  let a = linear(r)
+  let c = linear(g)
+  let e = linear(b)
+  let x = 0.4124564 * a + 0.3575761 * c + 0.1804375 * e
+  let y = 0.2126729 * a + 0.7151522 * c + 0.072175 * e
+  let z = 0.0193339 * a + 0.119192 * c + 0.9503041 * e
+  if s == XYZ {
+    return (x, y, z)
+  }
+  let fy = lab_f(y)
+  (116.0 * fy - 16.0, 500.0 * (lab_f(x / 0.95047) - fy), 200.0 * (fy - lab_f(z / 1.08883)))
+}
+fn inverse(a: F64, b: F64, c: F64, s: Space) -> (F64, F64, F64) {
+  if s == RGB {
+    return (a, b, c)
+  }
+  if s == YCbCr {
+    let red = a + 1.402 * (c - 0.5)
+    let blue = a + 1.772 * (b - 0.5)
+    return (red, (a - 0.299 * red - 0.114 * blue) / 0.587, blue)
+  }
+  if s == HSV || s == HSL {
+    let chroma = if s == HSV { b * c } else { (1.0 - (2.0 * c - 1.0).abs()) * b }
+    let m = if s == HSV { c - chroma } else { c - chroma / 2.0 }
+    let h = (a - 360.0 * (a / 360.0).floor()) / 60.0
+    let mid = m + chroma * (1.0 - (h - 2.0 * (h / 2.0).floor() - 1.0).abs())
+    let high = m + chroma
+    return if h < 1.0 { (high, mid, m) } else if h < 2.0 { (mid, high, m) } else if h < 3.0 { (m, high, mid) } else if h < 4.0 { (m, mid, high) } else if h < 5.0 { (mid, m, high) } else { (high, m, mid) }
+  }
+  let f = (a + 16.0) / 116.0
+  let x = if s == Lab { 0.95047 * inv_lab(f + b / 500.0) } else { a }
+  let y = if s == Lab { inv_lab(f) } else { b }
+  let z = if s == Lab { 1.08883 * inv_lab(f - c / 200.0) } else { c }
+  (gamma_encode(3.2404542 * x - 1.5371385 * y - 0.4985314 * z), gamma_encode(-0.969266 * x + 1.8760108 * y + 0.041556 * z), gamma_encode(0.0556434 * x - 0.2040259 * y + 1.0572252 * z))
+}
+
+/// sRGB D65. Hue in degrees, RGB scaled to one, full-range BT.601 chroma centered at 0.5.
+pub fn channels(image: im.Image, space: Space) -> Result[Channels, String] {
+  let p = im.rgb(image.width, image.height, image.pixels)?.pixels
+  let mut data: Array[F64] = []
+  for i in 0..<(p.len() / 3) {
+    let (x, y, z) = convert(p[3 * i].to_f64() / 255.0, p[3 * i + 1].to_f64() / 255.0, p[3 * i + 2].to_f64() / 255.0, space)
+    data = data.push(x).push(y).push(z)
+  }
+  Ok(Channels { width: image.width, height: image.height, space, data })
+}
+
+pub fn rgb(p: Channels) -> Result[im.Image, String] {
+  let mut out: Array[Int] = []
+  if p.data.len() % 3 != 0 {
+    return Err("incomplete triplet")
+  }
+  for i in 0..<(p.data.len() / 3) {
+    let (r, g, b) = inverse(p.data[3 * i], p.data[3 * i + 1], p.data[3 * i + 2], p.space)
+    for v in [r, g, b] {
+      if !v.is_finite() {
+        return Err("invalid color")
+      }
+      out = out.push((255.0 * v.max(0.0).min(1.0)).round().to_int().unwrap())
+    }
+  }
+  im.rgb(p.width, p.height, out)
+}
+
+pub fn rgba(width: Int, height: Int, pixels: Array[Int]) -> Result[im.Image, String] {
+  im.from_bytes(width, height, im.PixelFormat.Rgba8, bytes.from_array(pixels)?)
+}
+/// Straight-alpha source over an opaque RGB background.
+pub fn over(fg: im.Image, bg: im.Image) -> Result[im.Image, String] {
+  if fg.width != bg.width || fg.height != bg.height || fg.format != im.PixelFormat.Rgba8 || bg.format != im.PixelFormat.Rgb8 {
+    return Err("expected matching RGBA and RGB images")
+  }
+  let src = rgba(fg.width, fg.height, fg.pixels)?.pixels
+  let dst = im.rgb(bg.width, bg.height, bg.pixels)?.pixels
+  let mut out: Array[Int] = []
+  for i in 0..<(src.len() / 4) {
+    let alpha = src[4 * i + 3]
+    for c in 0..<3 { out = out.push((src[4 * i + c] * alpha + dst[3 * i + c] * (255 - alpha) + 127) / 255) }
+  }
+  im.rgb(bg.width, bg.height, out)
+}

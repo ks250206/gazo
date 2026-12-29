@@ -1,0 +1,78 @@
+import raster.{Plane}
+
+fn bin(v: F64) -> Int { (v.max(0.0).min(1.0) * 255.0).round().to_int().unwrap() }
+
+pub fn histogram(p: Plane) -> Array[Int] {
+  let mut h = Array.filled(256, 0)
+  for v in p.data {
+    let i = bin(v)
+    h[i] = h[i] + 1
+  }
+  h
+}
+pub fn lut(p: Plane, table: Array[F64]) -> Result[Plane, String] {
+  if table.len() != 256 {
+    return Err("expected 256 entries")
+  }
+  Plane.new(p.width, p.height, p.data.iter().map(fn(x: F64) { table[bin(x)] }).collect())
+}
+fn mapping(hist: Array[Int], n: Int, limit: Int) -> Array[F64] {
+  let mut h = hist
+  let mut extra = 0
+  for k in 0..<256 {
+    extra += (h[k] - limit).max(0)
+    h[k] = h[k].min(limit)
+  }
+  let mut first = 0
+  let mut sum = 0
+  let mut out: Array[F64] = []
+  for k in 0..<256 {
+    sum += h[k] + (extra * (k + 1)) / 256 - (extra * k) / 256
+    if first == 0 { first = sum }
+    out = out.push(if first == n { k.to_f64() / 255.0 } else { (sum - first).to_f64() / (n - first).to_f64() })
+  }
+  out
+}
+pub fn equalize(p: Plane) -> Result[Plane, String] {
+  lut(p, mapping(histogram(p), p.data.len(), p.data.len()))
+}
+/// Equal-sized tiles by edge replication; interpolate between tile centers.
+pub fn clahe(p: Plane, tile: Int, clip: F64) -> Result[Plane, String] {
+  if tile < 1 || tile > 4096 || !clip.is_finite() || clip <= 0.0 {
+    return Err("invalid tile or clip")
+  }
+  let nx = (p.width + tile - 1) / tile
+  let ny = (p.height + tile - 1) / tile
+  let size = tile * tile
+  let limit = (clip.min(256.0) * size.to_f64() / 256.0).floor().to_int().unwrap().max(1)
+  let mut tables: Array[Array[F64]] = []
+  for ty in 0..<ny {
+    for tx in 0..<nx {
+      let mut h = Array.filled(256, 0)
+      for y in 0..<tile {
+        let offset = (ty * tile + y).min(p.height - 1) * p.width
+        for x in 0..<tile {
+          let k = bin(p.data[offset + (tx * tile + x).min(p.width - 1)])
+          h[k] = h[k] + 1
+        }
+      }
+      tables = tables.push(mapping(h, size, limit))
+    }
+  }
+  let mut out: Array[F64] = []
+  for i in 0..<p.data.len() {
+    let x = (((i % p.width).to_f64() + 0.5) / tile.to_f64() - 0.5).max(0.0)
+    let y = (((i / p.width).to_f64() + 0.5) / tile.to_f64() - 0.5).max(0.0)
+    let a = x.floor().to_int().unwrap()
+    let b = y.floor().to_int().unwrap()
+    let u = x - x.floor()
+    let v = y - y.floor()
+    let c = (a + 1).min(nx - 1)
+    let d = (b + 1).min(ny - 1)
+    let k = bin(p.data[i])
+    let top = tables[b * nx + a][k] * (1.0 - u) + tables[b * nx + c][k] * u
+    let bot = tables[d * nx + a][k] * (1.0 - u) + tables[d * nx + c][k] * u
+    out = out.push(top * (1.0 - v) + bot * v)
+  }
+  Plane.new(p.width, p.height, out)
+}

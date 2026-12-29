@@ -1,0 +1,179 @@
+import gazo.measure as m
+import gazo.contour as ct
+import gazo.segmentation as s
+import gazo.morphology as morph
+import gazo.restoration as rest
+import gazo.filter as f
+import gazo.exposure as exp
+import gazo.draw as d
+import gazo.io as io
+import gazo as g
+import gazo.edit as e
+import gazo.color as c
+
+@test fn colors() -> Result[Unit, String] {
+  let p = g.rgb(3, 1, [255, 0, 0, 18, 53, 216, 127, 127, 127])?
+  for space in [c.RGB, c.HSV, c.HSL, c.Lab, c.XYZ, c.YCbCr] {
+    assert c.rgb(c.channels(p, space)?)?.pixels == p.pixels
+  }
+  assert (c.channels(p, c.Lab)?.data[0] - 53.2408).abs() < 0.001
+  assert c.over(c.rgba(1, 1, [255, 0, 0, 128])?, g.rgb(1, 1, [0, 0, 255])?)?.pixels == [128, 0, 127]
+  Ok(())
+}
+
+@test fn geometry() -> Result[Unit, String] {
+  let p = g.rgb(2, 1, [0, 0, 0, 255, 255, 255])?
+  for k in [e.Nearest, e.Bilinear, e.Bicubic, e.Lanczos] {
+    assert e.resample(p, 2, 1, k)? == p
+    assert e.rotate(p, 180.0, k, e.Edge)?.pixels == [255, 255, 255, 0, 0, 0]
+  }
+  assert e.pad(p, 1, 1, e.Wrap)?.pixels[0] == 255
+  assert e.resample(p, 3, 1, e.Bilinear)?.pixels[3] == 128
+  assert e.adjust(p, 1.0, 1.0, 1.0, 1.0)? == p
+  Ok(())
+}
+
+@test fn annotations() -> Result[Unit, String] {
+  let blank = g.rgb(5, 5, Array.filled(75, 0))?
+  let drawn = d.text(blank, 0, 0, "A", [255, 0, 0], 1)?
+  assert drawn.pixels[3] == 255
+  assert d.shape(blank, d.Circle(2, 2, 2), [255, 0, 0], 1)?.pixels[6] == 255
+  assert io.metadata([73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0])?.orientation == 6
+  assert io.metadata([255, 216, 255, 225, 0, 9]).is_err()
+  Ok(())
+}
+
+@test fn edge_map() -> Result[Unit, String] {
+  let p = g.Plane.new(5, 1, [0.0, 0.0, 1.0, 1.0, 1.0])?
+  assert f.canny(p, 0.5, 0.4, 1.0)?.data == [false, true, false, false, false]
+  assert f.edges(p, f.Scharr)?.data[1] == 16.0
+  assert f.box_blur(p, 1)?.data[1] == 1.0 / 3.0
+  assert f.bilateral(p, 1, 1.0, 0.1)?.data[1] < 0.001
+  assert exp.clahe(p, 3, 256.0)?.data == p.data
+  assert exp.equalize(p)? == p
+  Ok(())
+}
+
+@test fn restore() -> Result[Unit, String] {
+  let p = g.Plane.new(2, 2, [1.0, 2.0, 3.0, 4.0])?
+  let identity = g.Plane.new(1, 1, [1.0])?
+  assert rest.richardson_lucy(p, identity, 2)? == p
+  assert (rest.wiener(p, identity, 1.0)?.data[3] - 2.0).abs() < 1e-8
+  assert (rest.background(p, 1)?.data[3] - 4.0).abs() < 1e-8
+  assert rest.total_variation(p, 0.1, 5)?.data[3] < 4.0
+  assert rest.nonlocal_means(p, 1, 1, 2.0)?.data[0] > 1.0
+  assert rest.rolling_ball(p, 2, 1.0)?.data[3] < 4.0
+  Ok(())
+}
+
+@test fn structure() -> Result[Unit, String] {
+  let m = g.Mask.new(3, 3, [true, true, true, true, false, true, true, true, true])?
+  let solid = morph.fill_holes(m)?
+  assert solid.data[4]
+  let pt = morph.thin(solid, 0)?
+  assert pt.data == [false, false, false, false, true, false, false, false, false]
+  assert morph.binary(pt, morph.Disk(1), true)?.data == [false, true, false, true, true, true, false, true, false]
+  assert morph.medial(solid)?.1.data[4] == 4.0
+  assert morph.remove_small(pt, 2, false)?.data[4] == false
+  Ok(())
+}
+
+@test fn segment() -> Result[Unit, String] {
+  let p = g.Plane.new(6, 1, [0.0, 0.0, 0.5, 0.5, 1.0, 1.0])?
+  assert s.multi_otsu(p, 3)?.data == [1, 1, 2, 2, 3, 3]
+  assert s.grow(p, 1, 0, 0.1)?.data == [true, true, false, false, false, false]
+  assert s.adaptive(p, 1, s.Niblack(0.0))?.data == [false, false, true, false, true, false]
+  assert s.slic(p, 2, 0.1, 4)?.data == [1, 1, 2, 2, 3, 3]
+  let marks = g.Labels.new(6, 1, [1, 0, 0, 0, 0, 2])?
+  assert (s.random_walker(p, marks, 0.0, 100)?.data[1] - 0.2).abs() < 1e-6
+  let step = g.Plane.new(4, 1, [0.0, 0.0, 1.0, 1.0])?
+  assert s.chan_vese(step, g.Mask.new(4, 1, [false, false, false, true])?, 0.01, 3)?.data == [false, false, true, true]
+  Ok(())
+}
+
+@test fn outline() -> Result[Unit, String] {
+  let m = g.Mask.new(3, 3, [true, true, true, true, false, true, true, true, true])?
+  let paths = ct.trace(m, 2.0, 1.0)?
+  assert paths.len() == 2 && paths[0].len() == 13 && paths[1].len() == 5
+  let b = ct.bounds(paths[0])?
+  assert b.hull.len() == 4 && b.area == 18.0 && b.min_feret == 3.0
+  assert (b.circle.radius - 45.0.sqrt() * 0.5).abs() < 1e-10
+  Ok(())
+}
+
+@test fn descriptors() -> Result[Unit, String] {
+  let ring = g.Labels.new(3, 3, [1, 1, 1, 1, 0, 1, 1, 1, 1])?
+  let p = g.Plane.new(3, 3, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])?
+  let a = m.shapes(ring, Some(p), 1.0, 1.0)?[0]
+  assert a.euler == 0 && a.perimeter == 16.0 && a.solidity == 8.0 / 9.0
+  assert a.intensity.unwrap().mean == 4.0 && a.hu[0] == 0.1875
+  assert m.profile(p, ct.Point { x: 0.0, y: 0.0 }, ct.Point { x: 1.0, y: 1.0 }, 3)? == [0.0, 2.0, 4.0]
+  let marks = g.Labels.new(3, 1, [1, 0, 2])?
+  assert m.nearest(marks, 2.0, 1.0)?[0].distance == 4.0
+  assert m.distribution(marks, 2.0, 1.0, 3)?.counts == [0, 2, 0]
+  Ok(())
+}
+
+@test fn contour_fit() -> Result[Unit, String] {
+  let mut points: Array[ct.Point] = []
+  for i in 0..<12 {
+    let t = i.to_f64() * 0.5235987755982988
+    points = points.push(ct.Point { x: 8.0 + 4.0 * t.cos(), y: 2.0 + t.sin() })
+  }
+  let fit = ct.fit_ellipse(points)?
+  assert (fit.major - 8.0).abs() < 1e-8 && (fit.minor - 2.0).abs() < 1e-8
+  let p = g.Plane.new(3, 3, [1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0])?
+  let chain = [ct.Point { x: 0.0, y: 1.0 }, ct.Point { x: 2.0, y: 0.0 }, ct.Point { x: 2.0, y: 2.0 }, ct.Point { x: 0.0, y: 2.0 }]
+  assert ct.snake(p, chain, 0.01, 0.0, 2)?[0].y == 0.0
+  Ok(())
+}
+
+@test fn watershed_surface() -> Result[Unit, String] {
+  let p = g.Plane.new(5, 1, [0.0, 0.9, 0.2, 0.1, 0.0])?
+  let seeds = g.Labels.new(5, 1, [1, 0, 0, 0, 2])?
+  assert s.watershed_on(p, g.Mask.new(5, 1, Array.filled(5, true))?, seeds)?.data == [1, 1, 2, 2, 2]
+  Ok(())
+}
+
+@test fn bitmap_and_exif() -> Result[Unit, String] {
+  let im = g.rgb(1, 2, [255, 3, 4, 7, 8, 9])?
+  let bytes = io.encode_bmp(im)?
+  assert bytes.len() == 62 && bytes[54] == 9 && bytes[57] == 0
+  assert g.decode(bytes)? == im && g.decode_gray(bytes)?.height == 2
+  let jpeg = [255, 216, 255, 225, 0, 30, 69, 120, 105, 102, 0, 0, 73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0]
+  assert io.orient(im, io.metadata(jpeg)?.orientation)?.pixels == [7, 8, 9, 255, 3, 4]
+  assert io.bmp([66, 77]).is_err()
+  assert io.metadata([73, 73, 42, 0, 255, 255, 255, 255]).is_err()
+  Ok(())
+}
+
+@test fn reject_inputs() -> Result[Unit, String] {
+  let p = g.Plane.new(2, 1, [0.0, 1.0])?
+  assert exp.lut(p, [0.0]).is_err() && exp.clahe(p, 0, 1.0).is_err()
+  assert f.canny(p, 1.0, 1.0, 0.5).is_err() && f.bilateral(p, 1, 0.0, 1.0).is_err()
+  assert s.multi_otsu(p, 3).is_err() && s.adaptive(p, 1, s.Sauvola(0.1, 0.0)).is_err()
+  assert rest.richardson_lucy(p, p, 2).is_err()
+  assert s.random_walker(p, g.Labels.new(2, 1, [0, 1])?, 0.5, 10).is_err()
+  assert m.shapes(g.Labels.new(1, 1, [1])?, Some(p), 1.0, 1.0).is_err()
+  assert ct.bounds([ct.Point { x: 0.0, y: 0.0 }]).is_err()
+  Ok(())
+}
+
+@test fn one_pixel() -> Result[Unit, String] {
+  let p = g.Plane.new(1, 1, [0.75])?
+  let a = m.shapes(g.Labels.new(1, 1, [1])?, Some(p), 2.0, 3.0)?[0]
+  assert a.intensity.unwrap().stddev == 0.0
+  assert a.perimeter == 10.0 && a.bounds.min_feret == 2.0 && a.solidity == 1.0
+  assert a.euler == 1 && a.extent == 1.0 && a.orientation.abs() == 90.0
+  Ok(())
+}
+
+@test fn morphology_and_sharpen() -> Result[Unit, String] {
+  let p = g.Plane.new(3, 1, [0.0, 1.0, 0.0])?
+  assert morph.hat(p, morph.Ellipse(1, 0), false)? == p
+  assert morph.hat(p, morph.Cross(1), true)?.data == [1.0, 0.0, 1.0]
+  assert f.high_pass(p, 1.0)?.data[1] > 0.0 && f.unsharp(p, 1.0, 1.0)?.data[1] > 1.0
+  let level = g.Plane.new(3, 1, [1.0, 1.0, 1.0])?
+  assert s.adaptive(level, 1, s.Sauvola(0.2, 0.5))?.data == [true, true, true]
+  Ok(())
+}

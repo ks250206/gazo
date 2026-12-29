@@ -1,3 +1,4 @@
+import std.math
 import std.image as im
 
 /// Preserve the aspect ratio, without enlarging the source.
@@ -33,4 +34,120 @@ pub fn autocontrast(image: im.Image) -> Result[im.Image, String] {
   }
   let result = im.rgb(image.width, image.height, out)?
   Ok(im.Image { dpi_x: image.dpi_x, dpi_y: image.dpi_y, ..result })
+}
+
+pub enum Kernel { Nearest, Bilinear, Bicubic, Lanczos }
+pub enum Border { Edge, Reflect, Wrap, Constant(Int) }
+
+fn position(i: Int, n: Int, b: Border) -> Int {
+  if i >= 0 && i < n {
+    return i
+  }
+  match b {
+    Edge => i.max(0).min(n - 1),
+    Reflect => {
+      let k = ((i % (2 * n)) + 2 * n) % (2 * n)
+      if k < n { k } else { 2 * n - 1 - k }
+    },
+    Wrap => (i % n + n) % n,
+    Constant(_) => -1,
+  }
+}
+fn weight(d: F64, k: Kernel) -> F64 {
+  let x = d.abs()
+  if x < 1e-12 {
+    return 1.0
+  }
+  match k {
+    Nearest => if d >= -0.5 && d < 0.5 { 1.0 } else { 0.0 },
+    Bilinear => (1.0 - x).max(0.0),
+    Bicubic => if x < 1.0 { 1.0 + x * x * (1.5 * x - 2.5) } else if x < 2.0 { -0.5 * (x - 1.0) * (x - 2.0) * (x - 2.0) } else { 0.0 },
+    Lanczos => {
+      let a = math.pi() * x
+      if x < 3.0 { a.sin() * (a / 3.0).sin() * 3.0 / (a * a) } else { 0.0 }
+    },
+  }
+}
+fn warp(image: im.Image, w: Int, h: Int, k: Kernel, b: Border, map_point: fn(F64, F64) -> (F64, F64)) -> Result[im.Image, String] {
+  if w <= 0 || h <= 0 || w > 715827882 / h {
+    return Err("invalid output dimensions")
+  }
+  let fill = match b { Constant(v) => v, _ => 0 }
+  if fill < 0 || fill > 255 {
+    return Err("invalid border intensity")
+  }
+  let p = im.rgb(image.width, image.height, image.pixels)?
+  let r = match k { Nearest => 1, Bilinear => 1, Bicubic => 2, Lanczos => 3 }
+  let mut out: Array[Int] = []
+  for j in 0..<h {
+    for i in 0..<w {
+      let (x, y) = map_point(i.to_f64(), j.to_f64())
+      let x0 = x.floor().to_int().unwrap()
+      let y0 = y.floor().to_int().unwrap()
+      let mut sums = [0.0, 0.0, 0.0]
+      let mut total = 0.0
+      for v in (y0 + 1 - r)..=(y0 + r) {
+        let wy = weight(y - v.to_f64(), k)
+        if wy == 0.0 { continue }
+        let py = position(v, p.height, b)
+        for u in (x0 + 1 - r)..=(x0 + r) {
+          let a = wy * weight(x - u.to_f64(), k)
+          if a == 0.0 { continue }
+          let px = position(u, p.width, b)
+          total += a
+          for c in 0..<3 {
+            let val = if px < 0 || py < 0 { fill } else { p.pixels[3 * (py * p.width + px) + c] }
+            sums[c] = sums[c] + a * val.to_f64()
+          }
+        }
+      }
+      for value in sums { out = out.push((value / total).round().to_int().unwrap().max(0).min(255)) }
+    }
+  }
+  let result = im.rgb(w, h, out)?
+  Ok(im.Image { dpi_x: image.dpi_x, dpi_y: image.dpi_y, ..result })
+}
+pub fn resample(image: im.Image, w: Int, h: Int, k: Kernel) -> Result[im.Image, String] {
+  warp(image, w, h, k, Edge, fn(x: F64, y: F64) {
+    ((x + 0.5) * image.width.to_f64() / w.to_f64() - 0.5, (y + 0.5) * image.height.to_f64() / h.to_f64() - 0.5)
+  })
+}
+/// Clockwise, same canvas size, rotation about the pixel-grid center.
+pub fn rotate(image: im.Image, degrees: F64, k: Kernel, b: Border) -> Result[im.Image, String] {
+  if !degrees.is_finite() {
+    return Err("invalid angle")
+  }
+  let a = degrees * (math.pi() / 180.0)
+  let cx = (image.width.to_f64() - 1.0) * 0.5
+  let cy = (image.height.to_f64() - 1.0) * 0.5
+  warp(image, image.width, image.height, k, b, fn(x: F64, y: F64) {
+    (cx + (x - cx) * a.cos() + (y - cy) * a.sin(), cy - (x - cx) * a.sin() + (y - cy) * a.cos())
+  })
+}
+pub fn pad(image: im.Image, xpad: Int, ypad: Int, b: Border) -> Result[im.Image, String] {
+  if xpad < 0 || ypad < 0 || xpad > 357913940 || ypad > 357913940 {
+    return Err("invalid padding")
+  }
+  warp(image, image.width + 2 * xpad, image.height + 2 * ypad, Nearest, b, fn(x: F64, y: F64) { (x - xpad.to_f64(), y - ypad.to_f64()) })
+}
+
+pub fn adjust(image: im.Image, brightness: F64, contrast: F64, saturation: F64, gamma: F64) -> Result[im.Image, String] {
+  for v in [brightness, contrast, saturation, gamma] { if !v.is_finite() || v < 0.0 {
+    return Err("invalid multiplier")
+  }
+  }
+  if gamma == 0.0 {
+    return Err("expected positive exponent")
+  }
+  let p = im.rgb(image.width, image.height, image.pixels)?.pixels
+  let mut out: Array[Int] = []
+  for i in 0..<(p.len() / 3) {
+    let y = (0.2126 * p[3 * i].to_f64() + 0.7152 * p[3 * i + 1].to_f64() + 0.0722 * p[3 * i + 2].to_f64()) / 255.0
+    for c in 0..<3 {
+      let sat = y + (p[3 * i + c].to_f64() / 255.0 - y) * saturation
+      let v = ((sat * brightness - 0.5) * contrast + 0.5).max(0.0).min(1.0)
+      out = out.push((255.0 * v.pow(gamma)).round().to_int().unwrap())
+    }
+  }
+  im.rgb(image.width, image.height, out)
 }

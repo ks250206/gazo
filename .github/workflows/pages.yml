@@ -28,6 +28,11 @@ jobs:
         run: |
           shiki run > "$RUNNER_TEMP/areas"
           printf '1\n2\n1144\n1100\n' | diff - "$RUNNER_TEMP/areas"
+      - name: Verify shape measurements and API index
+        run: |
+          (cd examples/vision && shiki run) > "$RUNNER_TEMP/vision"
+          node scripts/docs.mjs < "$RUNNER_TEMP/vision"
+          git diff --exit-code -- docs/data.js
       - uses: actions/upload-pages-artifact@v3
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:

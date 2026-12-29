@@ -1,3 +1,6 @@
+import contour as ct
+import raster.{Mask, Plane}
+import std.stats
 import raster.{Labels}
 import std.math
 
@@ -54,6 +57,193 @@ pub fn regions(labels: Labels, dx: F64, dy: F64) -> Result[Array[Region], String
       width: right[k] - left[k] + 1, height: bottom[k] - top[k] + 1,
       touches_border: left[k] == 0 || top[k] == 0 || right[k] == labels.width - 1 || bottom[k] == labels.height - 1,
     })
+  }
+  Ok(out)
+}
+
+pub struct Intensity { pub min: F64, pub max: F64, pub mean: F64, pub stddev: F64 }
+pub struct Shape {
+  pub region: Region, pub perimeter: F64, pub crofton: F64, pub circularity: F64,
+  pub solidity: F64, pub convexity: F64, pub extent: F64, pub euler: Int,
+  pub major: F64, pub minor: F64, pub orientation: F64, pub eccentricity: F64,
+  pub hu: Array[F64], pub intensity: Option[Intensity], pub bounds: ct.Bounds,
+}
+
+fn invariants(a: F64, b: F64, c: F64, u: F64, v: F64, w: F64, z: F64) -> Array[F64] {
+  let p = u + w
+  let q = v + z
+  let r = u - 3.0 * w
+  let s = 3.0 * v - z
+  let t = p * (p * p - 3.0 * q * q)
+  let l = q * (3.0 * p * p - q * q)
+  [a + c, (a - c) * (a - c) + 4.0 * b * b, r * r + s * s, p * p + q * q, r * t + s * l, (a - c) * (p * p - q * q) + 4.0 * b * p * q, s * t - r * l]
+}
+
+fn offset(box: Region, x: Int, y: Int, width: Int) -> Int { (box.top + y) * width + box.left + x }
+
+/// Pixel-cell boundaries for shape metrics. Hu moments use pixel centers;
+/// the moment ellipse also includes the variance within each rectangular pixel.
+fn describe(box: Region, labels: Labels, image: Option[Plane], dx: F64, dy: F64) -> Result[Shape, String] {
+  let mut mask: Array[Bool] = []
+  let mut values: Array[F64] = []
+  let mut xx = 0.0
+  let mut xy = 0.0
+  let mut yy = 0.0
+  let mut xxx = 0.0
+  let mut xxy = 0.0
+  let mut xyy = 0.0
+  let mut yyy = 0.0
+  for j in 0..<box.height {
+    for i in 0..<box.width {
+      let k = offset(box, i, j, labels.width)
+      mask = mask.push(labels.data[k] == box.id)
+      if labels.data[k] != box.id { continue }
+      if let Some(p) = image { values = values.push(p.data[k]) }
+      let x = ((box.left + i).to_f64() - box.cx) * dx
+      let y = ((box.top + j).to_f64() - box.cy) * dy
+      xx += x * x
+      xy += x * y
+      yy += y * y
+      xxx += x * x * x
+      xxy += x * x * y
+      xyy += x * y * y
+      yyy += y * y * y
+    }
+  }
+  let n = box.pixels.to_f64()
+  let m2 = n * box.area
+  let m3 = m2 * box.area.sqrt()
+  let hu = invariants(xx / m2, xy / m2, yy / m2, xxx / m3, xxy / m3, xyy / m3, yyy / m3)
+  let a = xx / n + dx * dx / 12.0
+  let b = xy / n
+  let c = yy / n + dy * dy / 12.0
+  let delta = (a - c).hypot(2.0 * b)
+  let major = 4.0 * ((a + c + delta) * 0.5).sqrt()
+  let minor = 4.0 * ((a + c - delta).max(0.0) * 0.5).sqrt()
+  let eccentricity = (1.0 - minor * minor / (major * major)).max(0.0).sqrt()
+  let orientation = if delta == 0.0 { 0.0 } else { (2.0 * b).atan2(a - c) * 90.0 / math.pi() }
+  let loops = ct.trace(Mask.new(box.width, box.height, mask)?, dx, dy)?
+  let mut points: Array[ct.Point] = []
+  let mut euler = 0
+  let mut perimeter = 0.0
+  for path in loops {
+    let mut signed_area = 0.0
+    for i in 1..<path.len() {
+      let p = path[i - 1]
+      let q = path[i]
+      perimeter += (q.x - p.x).hypot(q.y - p.y)
+      signed_area += p.x * q.y - p.y * q.x
+      points = points.push(ct.Point { x: p.x + box.left.to_f64() * dx, y: p.y + box.top.to_f64() * dy })
+    }
+    euler += if signed_area > 0.0 { 1 } else { -1 }
+  }
+  let bounds = ct.bounds(points)?
+  let mut diagonal = 0.0
+  for i in 0..<mask.len() {
+    if !mask[i] { continue }
+    for u in [-1, 1] {
+      for v in [-1, 1] {
+        let x = i % box.width + u
+        let y = i / box.width + v
+        if x < 0 || x >= box.width || y < 0 || y >= box.height || !mask[y * box.width + x] { diagonal += 1.0 }
+      }
+    }
+  }
+  // Integrate four directions with unequal angular spacing for non-square cells.
+  let theta = dy.atan2(dx)
+  let mut horizontal = 0.0
+  for i in 0..<mask.len() {
+    if mask[i] {
+      if i % box.width == 0 || !mask[i - 1] { horizontal += dy }
+      if i % box.width == box.width - 1 || !mask[i + 1] { horizontal += dy }
+    }
+  }
+  let crofton = 0.5 * (theta * horizontal + (math.pi() * 0.5 - theta) * (perimeter - horizontal) + math.pi() * 0.25 * diagonal * dx * dy / dx.hypot(dy))
+  let intensity = if values.is_empty() { None } else {
+    Some(Intensity { min: stats.quantile(values, 0.0)?, max: stats.quantile(values, 1.0)?, mean: stats.mean(values)?, stddev: stats.std(values, 0)? })
+  }
+  Ok(Shape { region: box, perimeter, crofton, circularity: 4.0 * math.pi() * box.area / (perimeter * perimeter),
+    solidity: box.area / bounds.area, convexity: bounds.perimeter / perimeter,
+    extent: n / (box.width * box.height).to_f64(), euler, major, minor, orientation, eccentricity, hu, intensity, bounds
+  })
+}
+
+pub fn shapes(labels: Labels, image: Option[Plane], dx: F64, dy: F64) -> Result[Array[Shape], String] {
+  if let Some(p) = image {
+    if p.width != labels.width || p.height != labels.height {
+      return Err("intensity size mismatch")
+    }
+  }
+  let mut out: Array[Shape] = []
+  for box in regions(labels, dx, dy)? { out = out.push(describe(box, labels, image, dx, dy)?) }
+  Ok(out)
+}
+
+pub struct Neighbor { pub id: Int, pub nearest: Int, pub distance: F64 }
+pub fn nearest(labels: Labels, dx: F64, dy: F64) -> Result[Array[Neighbor], String] {
+  let boxes = regions(labels, dx, dy)?
+  if boxes.len() < 2 {
+    return Err("need at least two regions")
+  }
+  let mut out: Array[Neighbor] = []
+  for a in boxes {
+    let mut id = 0
+    let mut best = 0.0
+    for b in boxes {
+      if a.id == b.id { continue }
+      let distance = ((a.cx - b.cx) * dx).hypot((a.cy - b.cy) * dy)
+      if id == 0 || distance < best { id = b.id
+        best = distance
+      }
+    }
+    out = out.push(Neighbor { id: a.id, nearest: id, distance: best })
+  }
+  Ok(out)
+}
+pub struct Distribution { pub mean: F64, pub d10: F64, pub d50: F64, pub d90: F64, pub edges: Array[F64], pub counts: Array[Int] }
+pub fn distribution(labels: Labels, dx: F64, dy: F64, bins: Int) -> Result[Distribution, String] {
+  if bins < 1 || bins > 1048576 {
+    return Err("invalid bins")
+  }
+  let diam = regions(labels, dx, dy)?.iter().map(fn(r: Region) { r.diameter }).collect()
+  if diam.is_empty() {
+    return Err("no regions")
+  }
+  let lo = stats.quantile(diam, 0.0)?
+  let hi = stats.quantile(diam, 1.0)?
+  let start = if lo == hi { lo * 0.5 } else { lo }
+  let width = (if lo == hi { lo } else { hi - lo }) / bins.to_f64()
+  let mut counts = Array.filled(bins, 0)
+  for d in diam {
+    let i = ((d - start) / width).floor().to_int().unwrap().min(bins - 1)
+    counts[i] = counts[i] + 1
+  }
+  let edges = (0..=bins).map(fn(i: Int) { start + i.to_f64() * width }).collect()
+  Ok(Distribution { mean: stats.mean(diam)?, d10: stats.quantile(diam, 0.1)?, d50: stats.quantile(diam, 0.5)?, d90: stats.quantile(diam, 0.9)?, edges, counts })
+}
+
+/// Bilinear profile with both endpoints included, coordinates in pixels.
+pub fn profile(p: Plane, start: ct.Point, end: ct.Point, samples: Int) -> Result[Array[F64], String] {
+  if samples < 2 || samples > 1048576 {
+    return Err("invalid sample count")
+  }
+  for a in [start, end] {
+    if !(a.x >= 0.0 && a.y >= 0.0 && a.x <= (p.width - 1).to_f64() && a.y <= (p.height - 1).to_f64()) {
+      return Err("point outside image")
+    }
+  }
+  let mut out: Array[F64] = []
+  for i in 0..<samples {
+    let t = i.to_f64() / (samples - 1).to_f64()
+    let x = start.x + (end.x - start.x) * t
+    let y = start.y + (end.y - start.y) * t
+    let l = x.floor().to_int().unwrap()
+    let r = (l + 1).min(p.width - 1)
+    let u = y.floor().to_int().unwrap() * p.width
+    let v = (u + p.width).min((p.height - 1) * p.width)
+    let a = x - x.floor()
+    let b = y - y.floor()
+    out = out.push((1.0 - b) * ((1.0 - a) * p.data[u + l] + a * p.data[u + r]) + b * ((1.0 - a) * p.data[v + l] + a * p.data[v + r]))
   }
   Ok(out)
 }

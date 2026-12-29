@@ -1,3 +1,5 @@
+import segmentation as seg
+import raster.{Plane}
 import raster.{Mask}
 
 /// Sliding count along one axis. The exterior is background.
@@ -31,3 +33,160 @@ pub fn dilate(m: Mask, radius: Int) -> Result[Mask, String] { square(m, radius, 
 pub fn erode(m: Mask, radius: Int) -> Result[Mask, String] { square(m, radius, false) }
 pub fn opening(m: Mask, radius: Int) -> Result[Mask, String] { dilate(erode(m, radius)?, radius) }
 pub fn closing(m: Mask, radius: Int) -> Result[Mask, String] { erode(dilate(m, radius)?, radius) }
+
+pub enum Footprint { Disk(Int), Ellipse(Int, Int), Cross(Int) }
+
+fn offsets(shape: Footprint) -> Result[Array[(Int, Int)], String] {
+  let (a, b) = match shape { Disk(r) => (r, r), Ellipse(x, y) => (x, y), Cross(r) => (r, r) }
+  if a < 0 || b < 0 || a > 512 || b > 512 {
+    return Err("invalid footprint")
+  }
+  let mut out: Array[(Int, Int)] = []
+  for y in (-b)..=b {
+    for x in (-a)..=a {
+      let include = match shape {
+        Cross(_) => x == 0 || y == 0,
+        _ => x * x * b * b + y * y * a * a <= a * a * b * b,
+      }
+      if include { out = out.push((x, y)) }
+    }
+  }
+  Ok(out)
+}
+fn bit(m: Mask, x: Int, y: Int) -> Bool {
+  x >= 0 && x < m.width && y >= 0 && y < m.height && m.data[y * m.width + x]
+}
+pub fn binary(m: Mask, shape: Footprint, expand: Bool) -> Result[Mask, String] {
+  let points = offsets(shape)?
+  let mut out: Array[Bool] = []
+  for i in 0..<m.data.len() {
+    let mut v = !expand
+    for pair in points {
+      if bit(m, i % m.width + pair.0, i / m.width + pair.1) == expand { v = expand
+        break
+      }
+    }
+    out = out.push(v)
+  }
+  Mask.new(m.width, m.height, out)
+}
+pub fn grayscale(p: Plane, shape: Footprint, expand: Bool) -> Result[Plane, String] {
+  let points = offsets(shape)?
+  let mut out: Array[F64] = []
+  for i in 0..<p.data.len() {
+    let mut v = p.data[i]
+    for pair in points {
+      let x = i % p.width + pair.0
+      let y = i / p.width + pair.1
+      if x < 0 || y < 0 || x >= p.width || y >= p.height { continue }
+      let q = p.data[y * p.width + x]
+      v = if expand { v.max(q) } else { v.min(q) }
+    }
+    out = out.push(v)
+  }
+  Plane.new(p.width, p.height, out)
+}
+pub fn hat(p: Plane, shape: Footprint, black: Bool) -> Result[Plane, String] {
+  let bg = grayscale(grayscale(p, shape, black)?, shape, !black)?
+  Plane.new(p.width, p.height, (0..<p.data.len()).map(fn(i: Int) { (bg.data[i] - p.data[i]).abs() }).collect())
+}
+/// Binary geodesic reconstruction by connected components.
+pub fn reconstruct(seed: Mask, limit: Mask, eight: Bool) -> Result[Mask, String] {
+  if seed.width != limit.width || seed.height != limit.height {
+    return Err("mask size mismatch")
+  }
+  let cc = seg.label(limit, eight)?
+  let mut keep = Array.filled(seed.data.len() + 1, false)
+  for i in 0..<seed.data.len() {
+    if seed.data[i] {
+      if !limit.data[i] {
+        return Err("seed outside limit")
+      }
+      keep[cc.data[i]] = true
+    }
+  }
+  let mut out: Array[Bool] = []
+  for k in cc.data { out = out.push(keep[k]) }
+  Mask.new(seed.width, seed.height, out)
+}
+pub fn fill_holes(m: Mask) -> Result[Mask, String] {
+  let neg = Mask.new(m.width, m.height, m.data.iter().map(fn(x: Bool) { !x }).collect())?
+  let mut seed = neg.data
+  for i in 0..<seed.len() {
+    if i >= m.width && i + m.width < seed.len() && i % m.width > 0 && i % m.width + 1 < m.width { seed[i] = false }
+  }
+  let outside = reconstruct(Mask.new(m.width, m.height, seed)?, neg, false)?
+  Mask.new(m.width, m.height, outside.data.iter().map(fn(x: Bool) { !x }).collect())
+}
+pub fn remove_small(m: Mask, minimum: Int, eight: Bool) -> Result[Mask, String] {
+  if minimum < 1 {
+    return Err("invalid area")
+  }
+  let cc = seg.label(m, eight)?
+  let mut sizes = Array.filled(m.data.len() + 1, 0)
+  for k in cc.data { sizes[k] = sizes[k] + 1 }
+  let mut out: Array[Bool] = []
+  for k in cc.data { out = out.push(k > 0 && sizes[k] >= minimum) }
+  Mask.new(m.width, m.height, out)
+}
+
+/// Zhang-Suen two-phase deletion. Zero iterations means run to convergence.
+pub fn thin(m: Mask, iterations: Int) -> Result[Mask, String] {
+  if iterations < 0 {
+    return Err("negative iterations")
+  }
+  let mut src = m
+  let mut step = 0
+  while iterations == 0 || step < iterations {
+    let mut changed = false
+    for phase in 0..<2 {
+      let mut out = src.data
+      for i in 0..<src.data.len() {
+        if !src.data[i] { continue }
+        let x = i % m.width
+        let y = i / m.width
+        let a = [bit(src, x, y - 1), bit(src, x + 1, y - 1), bit(src, x + 1, y), bit(src, x + 1, y + 1), bit(src, x, y + 1), bit(src, x - 1, y + 1), bit(src, x - 1, y), bit(src, x - 1, y - 1)]
+        let mut n = 0
+        let mut changes = 0
+        for j in 0..<8 {
+          if a[j] { n += 1 }
+          if !a[j] && a[(j + 1) % 8] { changes += 1 }
+        }
+        let block = if phase == 0 { a[2] && a[4] && (a[0] || a[6]) } else { a[0] && a[6] && (a[2] || a[4]) }
+        if n >= 2 && n <= 6 && changes == 1 && !block {
+          out[i] = false
+          changed = true
+        }
+      }
+      src = Mask.new(m.width, m.height, out)?
+    }
+    step += 1
+    if !changed { break }
+  }
+  Ok(src)
+}
+
+/// Centers of maximal inscribed Euclidean disks and diameter of the largest
+/// covering disk at each pixel. Disks are open at the background boundary.
+pub fn medial(m: Mask) -> Result[(Mask, Plane), String] {
+  let d = seg.distance(m)?.data
+  let mut centers = m.data
+  let mut diam = Array.filled(d.len(), 0.0)
+  for i in 0..<d.len() {
+    if !m.data[i] { continue }
+    let r = d[i].floor().to_int().unwrap()
+    let cx = i % m.width
+    let cy = i / m.width
+    for y in (cy - r).max(0)..=(cy + r).min(m.height - 1) {
+      for x in (cx - r).max(0)..=(cx + r).min(m.width - 1) {
+        let j = y * m.width + x
+        let dist = (x - cx).to_f64().hypot((y - cy).to_f64())
+        if dist < d[i] && m.data[j] {
+          diam[j] = diam[j].max(2.0 * d[i])
+          if i != j && dist + d[j] <= d[i] { centers[j] = false }
+        }
+      }
+    }
+  }
+  Ok((Mask.new(m.width, m.height, centers)?, Plane.new(m.width, m.height, diam)?))
+}

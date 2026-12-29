@@ -1,4 +1,4 @@
-import raster.{Plane}
+import raster.{Plane, Mask}
 import std.signal as sig
 
 pub fn gaussian(p: Plane, sigma: F64) -> Result[Plane, String] {
@@ -26,4 +26,132 @@ pub fn sobel(p: Plane) -> Result[Plane, String] {
     }
   }
   Plane.new(w, p.height, out)
+}
+
+pub enum Operator { Sobel, Scharr, Prewitt, Roberts }
+fn at(p: Plane, x: Int, y: Int) -> F64 {
+  p.data[y.max(0).min(p.height - 1) * p.width + x.max(0).min(p.width - 1)]
+}
+fn gradient(p: Plane, x: Int, y: Int, op: Operator) -> (F64, F64) {
+  if op == Roberts {
+    return (at(p, x, y) - at(p, x + 1, y + 1), at(p, x + 1, y) - at(p, x, y + 1))
+  }
+  let a = if op == Scharr { 3.0 } else { 1.0 }
+  let b = if op == Scharr { 10.0 } else if op == Prewitt { 1.0 } else { 2.0 }
+  let diag = at(p, x + 1, y + 1) - at(p, x - 1, y - 1)
+  let cross = at(p, x + 1, y - 1) - at(p, x - 1, y + 1)
+  (a * (diag + cross) + b * (at(p, x + 1, y) - at(p, x - 1, y)), a * (diag - cross) + b * (at(p, x, y + 1) - at(p, x, y - 1)))
+}
+pub fn edges(p: Plane, op: Operator) -> Result[Plane, String] {
+  let mut data: Array[F64] = []
+  for i in 0..<p.data.len() {
+    let (x, y) = gradient(p, i % p.width, i / p.width, op)
+    data = data.push(x.hypot(y))
+  }
+  Plane.new(p.width, p.height, data)
+}
+
+pub fn laplacian(p: Plane) -> Result[Plane, String] {
+  let mut data: Array[F64] = []
+  for i in 0..<p.data.len() {
+    let x = i % p.width
+    let y = i / p.width
+    data = data.push(at(p, x - 1, y) + at(p, x + 1, y) + at(p, x, y - 1) + at(p, x, y + 1) - 4.0 * p.data[i])
+  }
+  Plane.new(p.width, p.height, data)
+}
+
+/// Four orientation bins, non-maximum suppression and 8-connected hysteresis.
+pub fn canny(p: Plane, sigma: F64, low: F64, high: F64) -> Result[Mask, String] {
+  if !(low >= 0.0 && high > 0.0 && high >= low && high.is_finite()) {
+    return Err("invalid hysteresis thresholds")
+  }
+  let smooth = gaussian(p, sigma)?
+  let mag = sobel(smooth)?
+  let mut weak = Array.filled(p.data.len(), false)
+  let mut strong = weak
+  let mut queue: Array[Int] = []
+  for i in 0..<p.data.len() {
+    let x = i % p.width
+    let y = i / p.width
+    let v = mag.data[i]
+    if v <= 0.0 || v < low { continue }
+    let (a, b) = gradient(smooth, x, y, Sobel)
+    let dx = if a.abs() < 0.41421356 * b.abs() { 0 } else { 1 }
+    let dy = if b.abs() < 0.41421356 * a.abs() { 0 } else if a * b < 0.0 { -1 } else { 1 }
+    if v > at(mag, x - dx, y - dy) && v >= at(mag, x + dx, y + dy) {
+      weak[i] = true
+      if v >= high { strong[i] = true
+        queue = queue.push(i)
+      }
+    }
+  }
+  let mut head = 0
+  while head < queue.len() {
+    let i = queue[head]
+    head += 1
+    let x = i % p.width
+    let y = i / p.width
+    for v in (y - 1).max(0)..=(y + 1).min(p.height - 1) {
+      for u in (x - 1).max(0)..=(x + 1).min(p.width - 1) {
+        let j = v * p.width + u
+        if weak[j] && !strong[j] {
+          strong[j] = true
+          queue = queue.push(j)
+        }
+      }
+    }
+  }
+  Mask.new(p.width, p.height, strong)
+}
+
+pub fn box_blur(p: Plane, r: Int) -> Result[Plane, String] {
+  if r < 0 || r > 4096 {
+    return Err("invalid radius")
+  }
+  let mut src = p
+  for axis in 0..<2 {
+    let mut out = Array.filled(p.data.len(), 0.0)
+    let w = src.width
+    for y in 0..<src.height {
+      let mut sum = 0.0
+      for j in (-r)..=r { sum += at(src, j, y) }
+      for x in 0..<w {
+        out[x * src.height + y] = sum / (2 * r + 1).to_f64()
+        sum += at(src, x + r + 1, y) - at(src, x - r, y)
+      }
+    }
+    src = Plane.new(src.height, w, out)?
+  }
+  Ok(src)
+}
+
+pub fn bilateral(p: Plane, r: Int, spatial: F64, range_sigma: F64) -> Result[Plane, String] {
+  if r < 0 || r > 128 || !(spatial > 0.0 && range_sigma > 0.0 && (spatial + range_sigma).is_finite()) {
+    return Err("invalid bilateral parameters")
+  }
+  let mut data: Array[F64] = []
+  for i in 0..<p.data.len() {
+    let mut sum = 0.0
+    let mut total = 0.0
+    for v in (-r)..=r {
+      for u in (-r)..=r {
+        let q = at(p, i % p.width + u, i / p.width + v)
+        let diff = (q - p.data[i]) / range_sigma
+        let w = (-0.5 * ((u * u + v * v).to_f64() / spatial / spatial + diff * diff)).exp()
+        sum += w * q
+        total += w
+      }
+    }
+    data = data.push(sum / total)
+  }
+  Plane.new(p.width, p.height, data)
+}
+pub fn high_pass(p: Plane, sigma: F64) -> Result[Plane, String] {
+  let low = gaussian(p, sigma)?
+  Plane.new(p.width, p.height, (0..<p.data.len()).map(fn(i: Int) { p.data[i] - low.data[i] }).collect())
+}
+pub fn unsharp(p: Plane, sigma: F64, amount: F64) -> Result[Plane, String] {
+  let high = high_pass(p, sigma)?
+  Plane.new(p.width, p.height, (0..<p.data.len()).map(fn(i: Int) { p.data[i] + amount * high.data[i] }).collect())
 }

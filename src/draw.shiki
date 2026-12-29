@@ -1,0 +1,72 @@
+import std.image as im
+import std.bytes
+pub enum Shape { Line(Int, Int, Int, Int), Rectangle(Int, Int, Int, Int), Circle(Int, Int, Int) }
+
+fn distance(shape: Shape, x: F64, y: F64) -> F64 {
+  match shape {
+    Circle(cx, cy, r) => (x - cx.to_f64()).hypot(y - cy.to_f64()) - r.to_f64(),
+    Rectangle(x0, y0, x1, y1) => {
+      let a = (x0.min(x1).to_f64() - x).max(x - x0.max(x1).to_f64())
+      let b = (y0.min(y1).to_f64() - y).max(y - y0.max(y1).to_f64())
+      a.max(b)
+    },
+    Line(x0, y0, x1, y1) => {
+      let dx = x1.to_f64() - x0.to_f64()
+      let dy = y1.to_f64() - y0.to_f64()
+      let u = x - x0.to_f64()
+      let v = y - y0.to_f64()
+      let t = ((u * dx + v * dy) / (dx * dx + dy * dy).max(1.0)).max(0.0).min(1.0)
+      (u - t * dx).hypot(v - t * dy)
+    },
+  }
+}
+fn paint(image: im.Image, ink: Array[Int], inside: fn(Int, Int) -> Bool) -> Result[im.Image, String] {
+  let color = im.rgb(1, 1, ink)?
+  let mut out = im.rgb(image.width, image.height, image.pixels)?.pixels
+  for y in 0..<image.height {
+    for x in 0..<image.width {
+      if inside(x, y) {
+        for c in 0..<3 { out[3 * (y * image.width + x) + c] = color.pixels[c] }
+      }
+    }
+  }
+  let result = im.rgb(image.width, image.height, out)?
+  Ok(im.Image { dpi_x: image.dpi_x, dpi_y: image.dpi_y, ..result })
+}
+/// Zero stroke fills closed shapes.
+pub fn shape(image: im.Image, item: Shape, ink: Array[Int], stroke: Int) -> Result[im.Image, String] {
+  if stroke < 0 {
+    return Err("negative stroke")
+  }
+  if let Circle(_, _, r) = item { if r < 0 {
+    return Err("negative radius")
+  }
+  }
+  paint(image, ink, fn(x: Int, y: Int) {
+    let d = distance(item, x.to_f64(), y.to_f64())
+    if stroke == 0 { d <= 0.0 } else { d.abs() <= stroke.to_f64() * 0.5 }
+  })
+}
+
+/// Compact 3x5 uppercase and digit font. Lowercase maps to uppercase.
+pub fn text(image: im.Image, x: Int, y: Int, label: String, ink: Array[Int], scale: Int) -> Result[im.Image, String] {
+  if scale < 1 || x < 0 || y < 0 {
+    return Err("invalid scale or origin")
+  }
+  let font = ["75557", "26227", "71747", "71717", "55711", "74717", "74757", "71111", "75757", "75717",
+    "25755", "65656", "74447", "65556", "74647", "74644", "74557", "55755", "72227", "11157", "55655", "44447", "57755",
+    "57775", "75557", "75744", "75573", "75655", "74717", "72222", "55557", "55552", "55775", "55255", "55222", "71247", "00000"]
+  let mut rows: Array[Int] = []
+  for c in bytes.utf8(label)? {
+    let code = if c >= 97 && c <= 122 { c - 32 } else { c }
+    let id = if code >= 48 && code <= 57 { code - 48 } else if code >= 65 && code <= 90 { code - 55 } else if code == 32 { 36 } else {
+      return Err("expected ASCII letters, digits or spaces")
+    }
+    for v in bytes.utf8(font[id])? { rows = rows.push(v - 48) }
+  }
+  paint(image, ink, fn(px: Int, py: Int) {
+    let u = (px - x) / scale
+    let v = (py - y) / scale
+    px >= x && py >= y && v < 5 && u / 4 < rows.len() / 5 && u % 4 < 3 && (rows[5 * (u / 4) + v] / [4, 2, 1][u % 4]) % 2 == 1
+  })
+}

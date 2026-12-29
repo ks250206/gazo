@@ -4,37 +4,38 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>gazo 画像 — Shiki の画像処理ライブラリ</title>
-<meta name="description" content="Shiki で画像を読み、接触した粒子を分け、領域を計測する。gazo の実行例と API ガイド。">
+<meta name="description" content="Shiki で画像を読み、フィルタや領域分割を使って形を計測する。gazo の実行例と API ガイド。">
 <link rel="stylesheet" href="style.css">
 <script defer src="particles.js"></script>
+<script defer src="data.js"></script>
 <script defer src="viewer.js"></script>
 </head>
 <body>
 <header>
 <a class="brand" href="./"><i></i>gazo</a>
-<nav><a href="#start">導入</a><a href="#api">API</a><a href="https://github.com/ks250206/gazo">GitHub ↗</a></nav>
+<nav><a href="#start">導入</a><a href="#measure">計測</a><a href="#api">API</a><a href="https://github.com/ks250206/gazo">GitHub ↗</a></nav>
 </header>
 <main>
 <section class="hero">
 <div>
-<div class="eyebrow">SHIKI &nbsp; / &nbsp; IMAGE PROCESSING</div>
+<div class="eyebrow">SHIKI &nbsp; / &nbsp; GAZO &nbsp; 0.5.0</div>
 <h1>gazo<span>画像</span></h1>
 <h2>画像を読み、分けて、測る。</h2>
-<p>Shiki の画像処理ライブラリ。写真の編集から顕微鏡画像の粒子解析、機械学習の前処理まで、同じ画像を使って進められます。</p>
+<p>Shiki の画像処理ライブラリ。写真の編集から輪郭の抽出や形状の計測、機械学習の前処理まで、同じ画像を使って進められます。</p>
 <a class="cta" href="#start">使ってみる <span>↓</span></a>
 </div>
-<figure>
-<div class="strip"><b>01 &nbsp; / &nbsp; 接触粒子の分離</b><span>43 × 25 px</span></div>
-<canvas width="43" height="25" aria-label="左右で接触した2つの円を使った粒子分離の作例"></canvas>
-<div class="switch" aria-label="処理段階" role="group">
-<button>原画像</button><button>連結成分</button><button>距離変換</button><button aria-pressed="true">Watershed</button>
+<figure id="vision">
+<div class="strip"><b>01 &nbsp; / &nbsp; 形状の計測</b><span>80 × 45 px</span></div>
+<canvas width="80" height="45" aria-label="左から青いリング、緑の斜めの棒、オレンジの円"></canvas>
+<div class="switch" role="group" aria-label="形状の計測">
+<button>原画像</button><button>Sobel</button><button>二値化</button><button aria-pressed="true">領域分割</button>
 </div>
-<figcaption aria-live="polite">2 領域 &nbsp; · &nbsp; 1,144 nm² / 1,100 nm²</figcaption>
+<figcaption aria-live="polite">3領域を検出</figcaption>
 </figure>
 </section>
 <section id="start">
 <div class="eyebrow">01 &nbsp; / &nbsp; QUICK START</div>
-<h2>接触した粒子を分ける</h2>
+<h2>接触した円を分ける</h2>
 <p><a href="https://github.com/ks250206/shiki-lang/releases/tag/v0.14.0">Shiki 0.14.0</a> を用意して、合成画像を使ったサンプルを実行します。外部画像は不要です。</p>
 <pre><code>git clone https://github.com/ks250206/gazo.git
 cd gazo/examples/particles
@@ -50,25 +51,59 @@ shiki run</code></pre>
   <em>let</em> labels = seg.watershed(mask, None)?
   measure.regions(labels, 2.0, 2.0)
 }</code></pre>
-<p>上の図は<a href="https://github.com/ks250206/gazo/blob/main/examples/particles/src/main.shiki">サンプル</a>の実行結果です。連結成分は1つですが、距離変換の山を起点に分けると2つになります。1画素が縦横ともに 2 nm の場合、286画素と275画素の面積はそれぞれ 1,144 nm² と 1,100 nm² です。</p>
-<p>実測画像ではノイズが余分な山を生む場合があります。平滑化してから二値化するか、粒子の中心に別々の正整数を置いた <code>Labels</code> を <code>Some(markers)</code> として渡してください。</p>
+<figure id="circles">
+<div class="strip"><b>02 &nbsp; / &nbsp; 接触した円の分離</b><span>43 × 25 px</span></div>
+<canvas width="43" height="25" aria-label="左右で接触した2つの円を使った粒子分離の作例"></canvas>
+<div class="switch" aria-label="処理段階" role="group">
+<button>原画像</button><button>連結成分</button><button>距離変換</button><button aria-pressed="true">Watershed</button>
+</div>
+<figcaption aria-live="polite">2 領域 &nbsp; · &nbsp; 286画素 / 275画素</figcaption>
+</figure>
+<p>上の図は<a href="https://github.com/ks250206/gazo/blob/main/examples/particles/src/main.shiki">サンプル</a>の実行結果です。連結成分は1つですが、距離変換の山を起点に分けると2つになります。画素間隔を縦横ともに 2 と指定したため、面積は 286 × 4 = 1,144 と 275 × 4 = 1,100 です。</p>
+<p>実測画像ではノイズが余分な山を生む場合があります。平滑化してから二値化するか、各領域の中心に別々の正整数を置いた <code>Labels</code> を <code>Some(markers)</code> として渡してください。</p>
+</section>
+<section id="measure">
+<div class="eyebrow">02 &nbsp; / &nbsp; MEASURE</div>
+<h2>輪郭から形を読み取る</h2>
+<p>ページ先頭の<a href="#vision">3つの図形</a>を計測した結果です。Sobel は輪郭を観察するために使っています。領域分割には原画像を大津法で二値化し、10画素未満の領域を除いたマスクを使います。</p>
+<table><thead><tr><th>ID</th><th>面積<br>px²</th><th>最大Feret径<br>px</th><th>円形度</th><th>オイラー数</th></tr></thead><tbody></tbody></table>
+<p>青いリングは外周と内周を持ちます。オイラー数は連結成分の数から穴の数を引いた値なので、リングでは 0、穴のない棒と円では 1 です。</p>
+<pre><code><em>import</em> gazo.morphology <em>as</em> morph
+<em>import</em> gazo.segmentation <em>as</em> s
+<em>import</em> gazo.measure <em>as</em> m
+
+<em>let</em> mask = s.otsu(field)?
+<em>let</em> clean = morph.remove_small(mask, 10, true)?
+<em>let</em> ids = s.label(clean, true)?
+<em>let</em> shapes = m.shapes(ids, Some(field), 1.0, 1.0)?</code></pre>
+<p>2つのデモはいずれも Shiki で計算した結果の切り替え表示です。<a href="https://github.com/ks250206/gazo/blob/main/examples/vision/src/main.shiki">形状計測のコードを見る ↗</a></p>
 </section>
 <section id="api">
-<div class="eyebrow">02 &nbsp; / &nbsp; MODULES</div>
+<div class="eyebrow">03 &nbsp; / &nbsp; MODULES</div>
 <h2>目的から探す</h2>
-<p>モジュール名から実装と関数の引数を確認できます。座標は左上が原点で、配列の順序は行優先です。</p>
+<p>関数名や引数の型で絞り込めます。各行からソースを開けます。</p>
+<label for="query">関数を検索</label> <span id="count" aria-live="polite"></span>
+<input type="search" id="query" placeholder="例　clahe、watershed、Mask">
+<div id="results"></div>
 <dl>
-<dt><a href="https://github.com/ks250206/gazo/blob/main/src/raster.shiki">gazo ↗</a></dt><dd>PNG・JPEG は <code>decode</code> で RGB8 に変換。<code>decode_gray</code> は符号なし単ページ灰色 TIFF にも対応し、輝度を 0〜1 の F64 で保持します。<code>preview</code> で表示範囲を指定できます。</dd>
-<dt><a href="https://github.com/ks250206/gazo/blob/main/src/edit.shiki">gazo.edit ↗</a></dt><dd><code>thumbnail</code> は縦横比を維持して縮小。<code>autocontrast</code> は RGB 各チャンネルの濃淡を伸ばします。</dd>
-<dt><a href="https://github.com/ks250206/gazo/blob/main/src/filter.shiki">gazo.filter ↗</a></dt><dd><code>gaussian</code> で平滑化、<code>median</code> で点状ノイズを除去。<code>sobel</code> は勾配の大きさを返します。</dd>
-<dt><a href="https://github.com/ks250206/gazo/blob/main/src/morphology.shiki">gazo.morphology ↗</a></dt><dd><code>dilate</code>、<code>erode</code>、<code>opening</code>、<code>closing</code> を正方形の近傍で実行。半径 1 は 3 × 3、画像外は背景です。</dd>
-<dt><a href="https://github.com/ks250206/gazo/blob/main/src/segmentation.shiki">gazo.segmentation ↗</a></dt><dd><code>threshold</code> と <code>otsu</code> は明るい部分を前景にします。<code>label</code> は4近傍と8近傍に対応。<code>distance</code> は画像外も背景とするユークリッド距離、<code>watershed</code> は4近傍で分離します。</dd>
-<dt><a href="https://github.com/ks250206/gazo/blob/main/src/measure.shiki">gazo.measure ↗</a></dt><dd><code>regions(labels, dx, dy)</code> で面積と円相当径を実寸に換算。重心と外接矩形はピクセル単位です。画像端に触れる領域も判別できます。</dd>
-<dt><a href="https://github.com/ks250206/gazo/blob/main/src/transforms.shiki">gazo.transforms ↗</a></dt><dd><code>compose</code> で切り抜き・反転・回転を順に適用。<code>paired</code> は教師マスクにも同じ変換を適用します。</dd>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/raster.shiki">gazo.raster ↗</a></dt><dd>Plane は F64、Mask は真偽値、Labels は背景を 0 とする整数を行優先で保持。左上画素の中心が (0, 0) です。</dd>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/io.shiki">gazo.io ↗</a></dt><dd>PNG・JPEG、24ビット非圧縮 BMP、単ページ TIFF を読み込みます。metadata は JPEG の EXIF または TIFF の向きと解像度を読み取ります。</dd>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/color.shiki">gazo.color ↗</a></dt><dd>sRGB、HSV、HSL、XYZ、Lab、YCbCr の相互変換。RGB は 0〜1、色相は度、白色点は D65。over は RGBA を RGB に合成します。</dd>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/edit.shiki">gazo.edit ↗</a></dt><dd>最近傍、双一次、双三次、Lanczos で拡縮・回転。rotate は時計回りでサイズを維持します。余白の補完には端点、反射、繰り返し、定数を選べます。</dd>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/draw.shiki">gazo.draw ↗</a></dt><dd>線、円、矩形の輪郭と塗りつぶし、英数字と空白を使う 3 × 5 の文字描画。</dd>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/exposure.shiki">gazo.exposure ↗</a></dt><dd>ヒストグラム、LUT、均等化、CLAHE は輝度を 0〜1 に制限して256階調で計算します。</dd>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/filter.shiki">gazo.filter ↗</a></dt><dd>平滑化、アンシャープマスク、勾配フィルタ、Canny。Canny の上下しきい値は正規化前の Sobel 勾配強度で指定します。</dd>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/restoration.shiki">gazo.restoration ↗</a></dt><dd>非局所平均、全変動、球面と多項式による背景推定。Wiener と Richardson–Lucy は画像の端を周期境界として扱います。</dd>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/morphology.shiki">gazo.morphology ↗</a></dt><dd>正方形、円、楕円、十字の近傍処理。穴埋め、再構成、細線化、内接円から求める局所厚さ。</dd>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/segmentation.shiki">gazo.segmentation ↗</a></dt><dd>多値大津法、Niblack、Sauvola、領域成長、Watershed、灰色画像の SLIC、2クラスの Random Walker、離散 Chan–Vese。</dd>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/contour.shiki">gazo.contour ↗</a></dt><dd>画素の辺に沿った閉輪郭、凸包、最小外接円、回転外接矩形、Feret 径、楕円の最小二乗近似、スネーク。</dd>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/measure.shiki">gazo.measure ↗</a></dt><dd>画素中心を用いた重心と Hu モーメント、面積、円相当径、周囲長、輝度統計、最近傍距離、線分プロファイル。</dd>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/transforms.shiki">gazo.transforms ↗</a></dt><dd>画像と教師マスクの同期変換、チャンネル別の標準化と NCHW バッチ。</dd>
 </dl>
+<p><a href="https://github.com/ks250206/gazo#計測の前提">計測の定義と制約 ↗</a></p>
 </section>
 <section>
-<div class="eyebrow">03 &nbsp; / &nbsp; TRAINING</div>
+<div class="eyebrow">04 &nbsp; / &nbsp; TRAINING</div>
 <h2>画像とマスクの位置を合わせる</h2>
 <pre><code><em>import</em> gazo.transforms <em>as</em> t
 
@@ -78,6 +113,6 @@ shiki run</code></pre>
 <p>この例では左右反転してから時計回りに90度回転します。<code>normalize</code> は RGB 値を 255 で割り、指定した平均と標準偏差で標準化します。出力は NCHW 順の <code>std.nn.Batch</code> で、上限は合計 1,048,576 要素です。</p>
 </section>
 </main>
-<footer>gazo &nbsp; / &nbsp; v0.1.0 <a href="https://github.com/ks250206/gazo/blob/main/LICENSE">MIT License ↗</a></footer>
+<footer>gazo &nbsp; / &nbsp; v0.5.0 <a href="https://github.com/ks250206/gazo/blob/main/LICENSE">MIT License ↗</a></footer>
 </body>
 </html>
