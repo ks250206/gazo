@@ -1,5 +1,5 @@
 const palette = [[27,34,50],[191,245,104],[135,167,255],[255,157,121]]
-function viewer(selector, frames, captions, modes) {
+function viewer(selector, frames, captions, modes, initial=3) {
   const root = document.querySelector(selector)
   const canvas = root.querySelector('canvas')
   const ctx = canvas.getContext('2d')
@@ -21,7 +21,7 @@ function viewer(selector, frames, captions, modes) {
     root.querySelector('figcaption').textContent = captions[stage]
   }
   buttons.forEach((button, i) => button.addEventListener('click', () => show(i)))
-  show(3)
+  show(initial)
 }
 
 viewer('#vision', gallery.images.map(s => Uint8Array.from(atob(s), c => c.charCodeAt(0))), [
@@ -43,7 +43,7 @@ for (const [id, area, feret, circularity, euler] of gallery.shapes) {
   row.firstChild.style.borderLeft = '8px solid rgb(' + palette[id].join(',') + ')'
 }
 
-const search = document.querySelector('input')
+const search = document.querySelector('#query')
 const results = document.querySelector('#results')
 function render() {
   const query = search.value.trim().toLowerCase()
@@ -210,3 +210,78 @@ function augmentationDemo() {
   show(1)
 }
 augmentationDemo()
+
+function volumeDemo() {
+  const root = document.querySelector('#volume')
+  const ctx = root.querySelector('canvas').getContext('2d')
+  const buttons = root.querySelectorAll('button')
+  const slider = root.querySelector('input')
+  const v = gallery.volume
+  const ids = atob(v.ids)
+  const pixels = atob(v.pixels)
+  const colors = [null,[179,241,99],[131,177,255],[255,158,112]]
+
+  // Draw visible voxel faces back to front along the positive XYZ diagonal.
+  function scene() {
+    function position(x,y,z) { return [407+13*(x-y),163+6*(x+y)-13*z] }
+    function polygon(points,fill,stroke) {
+      ctx.beginPath()
+      for (const p of points) ctx.lineTo(...position(...p))
+      if (fill) {
+        ctx.closePath()
+        ctx.fillStyle = fill
+        ctx.fill()
+      }
+      ctx.strokeStyle = stroke
+      ctx.stroke()
+    }
+    ctx.lineWidth = 1.4
+    for (let x=0; x<=40; x+=4) polygon([[x,0,0],[x,28,0]],null,'#3a475e')
+    for (let y=0; y<=28; y+=4) polygon([[0,y,0],[40,y,0]],null,'#3a475e')
+    function face(id,tone,points) {
+      const color = 'rgb('+colors[id].map(x=>Math.round(x*tone)).join(',')+')'
+      polygon(points,color,color)
+    }
+    for (let z=0; z<16; z++) for (let y=0; y<28; y++) for (let x=0; x<40; x++) {
+      const i = (z*28+y)*40+x
+      const id = ids.charCodeAt(i)
+      if (!id) continue
+      const a=x+1, b=y+1, c=z+1
+      if (a===40 || !ids.charCodeAt(i+1)) face(id,0.56,[[a,y,z],[a,b,z],[a,b,c],[a,y,c]])
+      if (b===28 || !ids.charCodeAt(i+40)) face(id,0.8,[[x,b,z],[a,b,z],[a,b,c],[x,b,c]])
+      if (c===16 || !ids.charCodeAt(i+1120)) face(id,1,[[x,y,c],[a,y,c],[a,b,c],[x,b,c]])
+    }
+  }
+  function show(mode) {
+    ctx.clearRect(0,0,970,610)
+    const z = +slider.value
+    if (!mode) scene()
+    else {
+      const data = mode===1 ? pixels.slice(z*1120,(z+1)*1120) : atob(mode===2?v.maximum:v.mean)
+      for (let i=0; i<1120; i++) {
+        const t = data.charCodeAt(i)/255
+        ctx.fillStyle = 'rgb('+[15+182*t,22+226*t,38+85*t].join(',')+')'
+        ctx.fillRect(65+21*(i%40),11+21*Math.floor(i/40),21,21)
+      }
+    }
+    buttons.forEach((b,i)=>b.setAttribute('aria-pressed',i===mode))
+    root.querySelector('output').textContent = 'Z = '+z
+    root.querySelector('figcaption').textContent = [
+      '3 領域　/　'+v.regions.map(r=>r[1].toLocaleString('ja-JP')).join('・')+' ボクセル',
+      'XY 断面　/　16 枚中 '+(z+1)+' 枚目',
+      '最大値投影　/　各位置の最も明るい値',
+      '平均値投影　/　表示用に明るさを調整'
+    ][mode]
+  }
+  buttons.forEach((b,i)=>b.addEventListener('click',()=>show(i)))
+  slider.addEventListener('input',()=>show(1))
+  show(0)
+}
+volumeDemo()
+viewer('#frequency', gallery.volume.frequency.map(s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0))), [
+  '4画素周期の縦縞を追加',
+  '対数パワー　/　中央が直流成分',
+  '帯域阻止後　/　縦縞を軽減',
+  '処理前後の差の絶対値'
+], ['gray','heat','gray','heat'], 0)
+document.querySelector('#mae').textContent = gallery.volume.errors.map(n=>n.toLocaleString('ja-JP')).join(' → ')

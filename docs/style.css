@@ -75,3 +75,13 @@ input{width:100%;padding:14px 16px;margin:10px 0;background:white;border:1px sol
 #augmentation canvas{image-rendering:auto;margin:10px 0 20px}
 #augmentation figcaption{line-height:1.6}
 @media(max-width:450px){#augmentation button{font-size:10px;padding-inline:0}}
+#volume canvas{image-rendering:auto;margin:10px auto;max-width:455px}
+#volume .depth{display:flex;align-items:center;gap:14px;margin:14px 4px 0}
+#volume label,#volume output{white-space:nowrap;color:#d3dced;font:12px var(--mono)}
+#volume output{min-width:48px;text-align:right}
+#volume input{flex:1;min-width:0;width:auto;padding:0;margin:0;accent-color:var(--green);cursor:pointer}
+#volume figcaption{padding-top:12px}
+#frequency,#augmentation{max-width:530px;margin:28px auto}
+#frequency canvas{margin:22px auto;max-width:400px}
+#frequency figcaption{line-height:1.6}
+@media(max-width:450px){#frequency button,#volume button{font-size:10px;padding-inline:0}}

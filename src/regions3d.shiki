@@ -1,0 +1,162 @@
+import volume as vol
+import std.signal as sig
+import std.math
+
+pub struct Mask3D {
+  pub width: Int, pub height: Int, pub depth: Int, pub data: Array[Bool],
+  invariant width > 0 && height > 0 && depth > 0 && data.len() % width == 0 && data.len() / width % height == 0 && data.len() / width / height == depth
+}
+pub struct Labels3D {
+  pub width: Int, pub height: Int, pub depth: Int, pub data: Array[Int],
+  invariant width > 0 && height > 0 && depth > 0 && data.len() % width == 0 && data.len() / width % height == 0 && data.len() / width / height == depth
+}
+pub enum Connectivity { Faces, Edges, Corners }
+pub struct Region {
+  pub id: Int, pub voxels: Int, pub volume: F64, pub surface: F64, pub diameter: F64,
+  pub cx: F64, pub cy: F64, pub cz: F64,
+  pub x: Int, pub y: Int, pub z: Int, pub width: Int, pub height: Int, pub depth: Int,
+  pub touches_border: Bool,
+}
+
+pub fn mask(width: Int, height: Int, depth: Int, data: Array[Bool]) -> Result[Mask3D, String] {
+  Mask3D.try_from(width, height, depth, data)
+}
+pub fn threshold(v: vol.Volume, level: F64) -> Result[Mask3D, String] {
+  if !level.is_finite() {
+    return Err("nonfinite threshold")
+  }
+  mask(v.width, v.height, v.depth, v.data.iter().map(fn(x: F64) { x > level }).collect())
+}
+/// A single threshold over all slices, in original intensity units.
+pub fn otsu(v: vol.Volume) -> Result[Mask3D, String] {
+  threshold(v, sig.otsu_threshold(v.data, 256)?)
+}
+
+fn offsets(mode: Connectivity) -> Array[(Int, Int, Int)] {
+  let limit = match mode { Faces => 1, Edges => 2, Corners => 3 }
+  let mut steps: Array[(Int, Int, Int)] = []
+  for z in -1..=1 {
+    for y in -1..=1 {
+      for x in -1..=1 {
+        let n = x.abs() + y.abs() + z.abs()
+        if n > 0 && n <= limit { steps = steps.push((x, y, z)) }
+      }
+    }
+  }
+  steps
+}
+
+/// Flood fill with 6/18/26 neighbors. Assign IDs by first voxel in ZYX order.
+pub fn label(m: Mask3D, mode: Connectivity) -> Result[Labels3D, String] {
+  let w = m.width
+  let h = m.height
+  let area = w * h
+  let steps = offsets(mode)
+  let mut labels = Array.filled(m.data.len(), 0)
+  let mut id = 0
+  for start in 0..<m.data.len() {
+    if !m.data[start] || labels[start] != 0 { continue }
+    id += 1
+    let mut queue = [start]
+    labels[start] = id
+    let mut head = 0
+    while head < queue.len() {
+      let i = queue[head]
+      head += 1
+      let x = i % w
+      let y = i / w % h
+      let z = i / area
+      for offset in steps {
+        let a = x + offset.0
+        let b = y + offset.1
+        let c = z + offset.2
+        if a < 0 || a >= w || b < 0 || b >= h || c < 0 || c >= m.depth { continue }
+        let j = (c * h + b) * w + a
+        if m.data[j] && labels[j] == 0 {
+          labels[j] = id
+          queue = queue.push(j)
+        }
+      }
+    }
+  }
+  Labels3D.try_from(w, h, m.depth, labels)
+}
+
+fn max_id(labels: Labels3D) -> Result[Int, String] {
+  let mut last = 0
+  for k in labels.data {
+    if k < 0 || k > labels.data.len() {
+      return Err("invalid label id")
+    }
+    last = last.max(k)
+  }
+  Ok(last)
+}
+pub fn remove_small(labels: Labels3D, min_voxels: Int) -> Result[Mask3D, String] {
+  if min_voxels < 1 {
+    return Err("invalid minimum size")
+  }
+  let mut counts = Array.filled(max_id(labels)? + 1, 0)
+  for k in labels.data { counts[k] = counts[k] + 1 }
+  let mut bits: Array[Bool] = []
+  for k in labels.data { bits = bits.push(k != 0 && counts[k] >= min_voxels) }
+  mask(labels.width, labels.height, labels.depth, bits)
+}
+
+/// Centroids are zero-based voxel centers. Physical surface is the sum of
+/// exposed axis-aligned faces, including the boundary of the sampled field.
+pub fn measure(labels: Labels3D, pitch: vol.Spacing) -> Result[Array[Region], String] {
+  let s = vol.spacing(pitch.x, pitch.y, pitch.z)?
+  let cell = s.x * s.y * s.z
+  let face = [s.y * s.z, s.x * s.z, s.x * s.y]
+  for value in [cell, face[0], face[1], face[2]] {
+    if !value.is_finite() || value <= 0.0 {
+      return Err("spacing outside numeric range")
+    }
+  }
+  let n = max_id(labels)? + 1
+  let w = labels.width
+  let h = labels.height
+  let dims = [w, h, labels.depth]
+  let strides = [1, w, w * h]
+  let mut count = Array.filled(n, 0)
+  let mut areas = Array.filled(n, 0.0)
+  let mut lo = Array.filled(3 * n, labels.data.len())
+  let mut hi = Array.filled(3 * n, 0)
+  let mut sums = Array.filled(3 * n, 0.0)
+  let mut border = Array.filled(n, false)
+  for i in 0..<labels.data.len() {
+    let id = labels.data[i]
+    if id == 0 { continue }
+    count[id] = count[id] + 1
+    let coords = [i % w, i / w % h, i / (w * h)]
+    for axis in 0..<3 {
+      let k = 3 * id + axis
+      let x = coords[axis]
+      sums[k] = sums[k] + x.to_f64()
+      lo[k] = lo[k].min(x)
+      hi[k] = hi[k].max(x)
+      let first = x == 0
+      let last = x == dims[axis] - 1
+      if first || last { border[id] = true }
+      if first || labels.data[i - strides[axis]] != id { areas[id] = areas[id] + face[axis] }
+      if last || labels.data[i + strides[axis]] != id { areas[id] = areas[id] + face[axis] }
+    }
+  }
+  let mut out: Array[Region] = []
+  for id in 1..<n {
+    if count[id] == 0 { continue }
+    let k = 3 * id
+    let m = count[id].to_f64()
+    let size = m * cell
+    let diameter = 2.0 * ((0.75 / math.pi()) * size).pow(1.0 / 3.0)
+    if !size.is_finite() || !areas[id].is_finite() || diameter <= 0.0 {
+      return Err("measurement outside numeric range")
+    }
+    out = out.push(Region { id, voxels: count[id], volume: size, surface: areas[id], diameter,
+      cx: sums[k] / m, cy: sums[k + 1] / m, cz: sums[k + 2] / m, x: lo[k], y: lo[k + 1], z: lo[k + 2],
+      width: hi[k] - lo[k] + 1, height: hi[k + 1] - lo[k + 1] + 1, depth: hi[k + 2] - lo[k + 2] + 1, touches_border: border[id]
+    })
+  }
+  Ok(out)
+}

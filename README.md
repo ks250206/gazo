@@ -1,8 +1,8 @@
-# gazo（画像） v0.8.0
+# gazo（画像） v0.9.0
 
-[日本語ガイド・デモ・API 検索](https://ks250206.github.io/gazo/) · [データ拡張](examples/augmentation/src/main.shiki) · [分類用バッチ](examples/folder/src/main.shiki) · [位置合わせ・特徴点マッチング](examples/matching/src/main.shiki) · [形状計測](examples/vision/src/main.shiki) · [接触した円の分離](examples/particles/src/main.shiki) · [テスト](tests)
+[日本語ガイド・デモ・API 検索](https://ks250206.github.io/gazo/) · [3D計測とFFT](examples/volume/src/main.shiki) · [データ拡張](examples/augmentation/src/main.shiki) · [分類用バッチ](examples/folder/src/main.shiki) · [位置合わせ・特徴点マッチング](examples/matching/src/main.shiki) · [形状計測](examples/vision/src/main.shiki) · [接触した円の分離](examples/particles/src/main.shiki) · [テスト](tests)
 
-Image processing, feature matching, registration, quantitative measurements and paired training transforms for Shiki.
+Image processing, volumetric measurements, FFT filtering, registration and training transforms for Shiki.
 
 Shiki の画像を編集し、領域を分けて測り、学習用のバッチに変換するライブラリです。Shiki 0.14.0、Edition 2026 の標準ライブラリだけを使います。
 
@@ -33,6 +33,81 @@ fn analyze(bytes: Array[Int]) -> Result[Array[measure.Region], String] {
   measure.regions(labels, 2.0, 2.0)
 }
 ```
+
+## 16ビット画像を重ねて立体を測る
+
+```sh
+(cd examples/volume && shiki run)
+```
+
+[実行例](examples/volume/src/main.shiki)は 40 × 28 画素の断面16枚を合成し、16ビットのマルチページ TIFF に保存して読み戻します。[3Dデモ](https://ks250206.github.io/gazo/#volume)では断面の位置と投影方法を切り替えられます。
+
+```shiki
+import gazo.precision as raw
+import gazo.volume as vol
+import gazo.regions3d as r3
+
+fn measure(bytes: Array[Int]) -> Result[Array[r3.Region], String] {
+  let v = raw.decode_tiff(bytes)?.voxels
+  let ids = r3.label(r3.otsu(v)?, r3.Faces)?
+  r3.measure(ids, vol.spacing(1.0, 1.0, 1.0)?)
+}
+```
+
+`r3.otsu` は全断面から共通のしきい値を求めます。固定する場合は `r3.threshold(v, level)?` を使い、値が level より大きいボクセルを前景にします。連結条件は面のみの `Faces`（6近傍）、辺も含む `Edges`（18近傍）、頂点も含む `Corners`（26近傍）です。ラベルは背景が 0、前景は最初に見つかった順に 1 から割り当てます。小領域を除くには `r3.remove_small(ids, min_voxels)?` でマスクに戻してから再度ラベルを付けます。
+
+| 領域 | ボクセル数 | 体積 | 表面積 |
+| --- | ---: | ---: | ---: |
+| 球 | 1,419 | 1,419 | 894 |
+| 楕円体 | 513 | 513 | 486 |
+| 小さな球 | 257 | 257 | 294 |
+
+ここでは各方向の間隔を 1 にしています。`vol.spacing(dx, dy, dz)` に実際の標本間隔を渡すと、体積はボクセル数 × dx × dy × dz、表面積は画像端を含む露出面の面積の合計になります。階段状の表面を数えるので、滑らかな曲面の面積とは異なります。`diameter` は等体積球の直径です。重心と外接直方体はボクセル単位で、先頭のボクセル中心が (0, 0, 0) です。
+
+### 配列の軸と断面
+
+`vol.create(width, height, depth, data)?` は X が最も速く変化する順で、有限の F64 値を受け取ります。同じ寸法の `Plane` の配列は `vol.stack(planes)?` でまとめられます。多次元データは次のように軸を選びます。
+
+```shiki
+import gazo.nd as nd
+import gazo.volume as vol
+
+// 時刻、チャンネル、Z、Y、X の順。各添字は 0 から始まる。
+let series = nd.image([2, 3, 16, 28, 40], values)?
+let frame = nd.select(series, 0, 1)?
+let v = nd.volume(nd.select(frame, 0, 2)?)?
+let xy = vol.slice(v, vol.Z, 8)?
+let xz = vol.slice(v, vol.Y, 4)?
+let yz = vol.slice(v, vol.X, 10)?
+let mip = vol.project(v, vol.Z, vol.Maximum)?
+```
+
+`nd.select` は選択した軸を取り除きます。残った軸が [Z, Y, X] なら `nd.volume`、[Y, X] なら `nd.plane` に渡します。`vol.project` は `Maximum`、`Minimum`、`Mean` に対応します。
+
+### TIFF と画素値の扱い
+
+- `raw.decode_tiff(bytes)?` の `dtype` は元の型、`voxels` は元の数値を F64 で保持します。ページ順を Z として扱い、寸法と型が共通の単一チャンネル BlackIsZero に対応します。標準ライブラリのページ上限は 4,096 枚です。全断面をメモリ上に展開します。
+- `import std.tiff as tif` のもとで `raw.encode_tiff(v, raw.U16, tif.Deflate)?` と書くとリトルエンディアンの TIFF が得られます。型は U8・U16・I16・F32・F64、圧縮は Uncompressed・Deflate・PackBits です。整数型に小数や範囲外の値を渡すとエラーになります。F32 は単精度に丸められます。元のタグや解像度の引き継ぎは行いません。
+- `std.image.Image` の Gray8・Gray16・F32 と `Plane` は `raw.from_image` と `raw.to_image` で相互変換できます。従来の `g.decode_gray` は単ページの符号なしグレースケール TIFF を 0〜1 に正規化します。表示範囲だけを調整するには `g.preview(plane, low, high)?` を使います。
+
+## 周波数フィルタで周期的な縞を抑える
+
+```shiki
+import gazo.frequency as freq
+import gazo.volume as vol
+
+let spectrum = freq.fft2(noisy)?
+let power = vol.slice(freq.power(spectrum, true)?, vol.Z, 0)?
+let clean = freq.filter2(noisy, 1.0, 1.0, freq.Stop(0.23, 0.27), freq.Ideal)?
+let smooth = freq.filter3(v, vol.spacing(1.0, 1.0, 2.0)?, freq.Low(0.1), freq.Gaussian)?
+```
+
+[デモ](https://ks250206.github.io/gazo/#frequency)は4画素周期の縦縞を追加し、0.25 周期/画素付近の帯域を除きます。元画像との平均絶対誤差は 6,000 から約 1,715 に下がります。指定帯域の輪郭成分も弱まるので、処理前後の差分も確認してください。
+
+- `fft2` と `fft3` は直流成分を先頭に置いた全複素スペクトルを返します。2D の深さは 1 です。`power(s, true)` は直流成分を中央に移し、全要素の和が入力の平均二乗値になるよう正規化します。逆変換は `ifft2` と `ifft3` で実数に戻します。
+- 遮断周波数の単位は標本間隔の単位あたりの周期数です。周期境界を仮定し、各方向の間隔を考慮した動径周波数を使います。`Low`、`High`、`Band`、`Stop` を、`Ideal`、`Gaussian`、`Butterworth(次数)`（1〜32）と組み合わせます。理想低域通過は遮断周波数を含みます。
+- 低域通過の利得は周波数と遮断周波数の比を t として、Gaussian が exp(−t²/2)、Butterworth が 1/(1+t²ⁿ) です。高域通過は 1 から低域通過の利得を引いた値、帯域通過は下限の高域通過と上限の低域通過の積、帯域阻止はその補数です。同じスペクトルを再利用する場合は `freq.filter(spectrum, pitch, pass, profile)?` に渡します。
+
 
 ## 同じデータ拡張を画像と注釈に適用する
 
@@ -173,6 +248,11 @@ fn rectify(image: g.Image, k: cam.Intrinsics, d: cam.Distortion) -> Result[g.Ima
 | モジュール | 機能 |
 | --- | --- |
 | [gazo](src/lib.shiki) / [raster](src/raster.shiki) | std.image の RGB8、PNG・JPEG 入出力、切り抜き、リサイズ、グレースケール TIFF 読み込み、表示レンジ |
+| [gazo.nd](src/nd.shiki) | 多次元配列の軸選択と2D・3D画像への変換 |
+| [gazo.volume](src/volume.shiki) | 3Dボリュームの構築、断面、投影、切り出し |
+| [gazo.precision](src/precision.shiki) | 画素値を保持したマルチページ TIFF の読み書きと画像型変換 |
+| [gazo.regions3d](src/regions3d.shiki) | 3D領域分割、体積、表面積、重心、外接直方体 |
+| [gazo.frequency](src/frequency.shiki) | 2D・3D FFT、パワースペクトル、周波数フィルタ |
 | [gazo.io](src/io.shiki) | 24 ビット非圧縮 BMP、単ページ TIFF、JPEG EXIF・TIFF IFD0 の向きと DPI |
 | [gazo.color](src/color.shiki) | sRGB、HSV、HSL、XYZ、Lab、YCbCr、RGBA 合成 |
 | [gazo.edit](src/edit.shiki) | 明度・彩度・コントラスト・ガンマ、サムネイル、補間・回転・余白 |
@@ -286,10 +366,13 @@ shiki test
 (cd examples/matching && shiki run) > /tmp/gazo-matching
 (cd examples/folder && shiki run --policy policy.json)
 (cd examples/augmentation && shiki run) > /tmp/gazo-augmentation
-node scripts/docs.mjs /tmp/gazo-matching /tmp/gazo-augmentation < /tmp/gazo-vision
+(cd examples/volume && shiki run) > /tmp/gazo-volume
+node scripts/docs.mjs /tmp/gazo-matching /tmp/gazo-augmentation /tmp/gazo-volume < /tmp/gazo-vision
 ```
 
 [比較テスト](tests/reference.shiki) の期待値は OpenCV・scikit-image・SciPy の小さな数値配列から生成しています。再生成する場合のみ、NumPy、opencv-python-headless、scikit-image、SciPy のある環境で `python scripts/reference.py > tests/reference.shiki` を実行します。通常のテストには Python は不要です。
+
+[3Dの比較テスト](tests/science_reference.shiki)は NumPy の多次元 FFT と SciPy の連結成分を使って検証します。期待値は `python scripts/science_reference.py > tests/science_reference.shiki` で再生成できます。
 
 ## License
 

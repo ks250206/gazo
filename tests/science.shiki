@@ -1,0 +1,154 @@
+import gazo.frequency as freq
+import gazo.regions3d as r3
+import gazo.precision as raw
+import std.tiff as tif
+import gazo.volume as vol
+import gazo.nd as nd
+import gazo as g
+
+@test fn axes_and_projections() -> Result[Unit, String] {
+  let src = nd.image([2, 2, 2, 2, 3], (0..<48).map(fn(i: Int) { i.to_f64() }).collect())?
+  assert nd.at(src, [1, 1, 1, 1, 2])? == 47.0
+  let picked = nd.select(nd.select(src, 1, 1)?, 0, 0)?
+  let v = nd.volume(picked)?
+  assert vol.at(v, 2, 1, 1)? == 23.0
+  assert vol.slice(v, vol.X, 1)?.data == [13.0, 16.0, 19.0, 22.0]
+  assert vol.slice(v, vol.Y, 0)?.data == [12.0, 13.0, 14.0, 18.0, 19.0, 20.0]
+  assert vol.slice(v, vol.Z, 1)? == nd.plane(nd.select(picked, 0, 1)?)?
+  assert vol.project(v, vol.Y, vol.Minimum)? == vol.slice(v, vol.Y, 0)?
+  assert vol.project(v, vol.Z, vol.Maximum)? == vol.slice(v, vol.Z, 1)?
+  assert vol.project(v, vol.X, vol.Mean)? == vol.slice(v, vol.X, 1)?
+  assert vol.crop(v, 1, 1, 0, 2, 1, 2)?.data == [16.0, 17.0, 22.0, 23.0]
+  assert vol.slice(v, vol.X, 3).is_err() && nd.select(src, 3, -1).is_err()
+  assert nd.image([Int.MAX, 2], []).is_err() && vol.create(1, 1, 2, [0.0]).is_err()
+  Ok(())
+}
+
+@test fn raw_tiff_stack() -> Result[Unit, String] {
+  let v = vol.create(2, 1, 2, [0.0, 32767.0, 32768.0, 65535.0])?
+  let bytes = raw.encode_tiff(v, raw.U16, tif.Deflate)?
+  let stack = raw.decode_tiff(bytes)?
+  assert stack.dtype == raw.U16 && stack.voxels == v && g.decode_gray(bytes).is_err()
+  let p = vol.slice(v, vol.Z, 1)?
+  assert raw.from_image(raw.to_image(p, raw.U16)?)? == p
+  let signed = vol.create(2, 1, 1, [-32768.0, 32767.0])?
+  assert raw.decode_tiff(raw.encode_tiff(signed, raw.I16, tif.PackBits)?)?.voxels == signed
+  assert raw.encode_tiff(signed, raw.U16, tif.Uncompressed).is_err()
+  Ok(())
+}
+
+@test fn floating_tiff_stack() -> Result[Unit, String] {
+  let p = g.Plane.new(2, 1, [-30.125, 0.25])?
+  let v = vol.stack([p, p])?
+  assert raw.from_image(raw.to_image(p, raw.F32)?)? == p
+  for kind in [raw.F32, raw.F64] {
+    assert raw.decode_tiff(raw.encode_tiff(v, kind, tif.Uncompressed)?)?.voxels == v
+  }
+  let fine = vol.create(1, 1, 1, [1.0000000001])?
+  assert raw.decode_tiff(raw.encode_tiff(fine, raw.F64, tif.Deflate)?)?.voxels == fine
+  assert raw.encode_tiff(fine, raw.U16, tif.Deflate).is_err()
+  let a = tif.image(1, 1, 1, 16, tif.Unsigned, [10.0])?
+  let b = tif.image(1, 1, 1, 32, tif.Float, [-1.0])?
+  assert raw.decode_tiff(tif.encode([a, b], tif.Uncompressed, tif.BigEndian)?).is_err()
+  assert raw.decode_tiff(tif.encode([b], tif.Uncompressed, tif.BigEndian)?)?.voxels.data == [-1.0]
+  Ok(())
+}
+
+@test fn connectivity() -> Result[Unit, String] {
+  let mut bits = Array.filled(27, false)
+  bits[0] = true
+  bits[4] = true
+  bits[17] = true
+  let m = r3.mask(3, 3, 3, bits)?
+  let pitch = vol.spacing(1.0, 1.0, 1.0)?
+  for pair in [(r3.Faces, 3), (r3.Edges, 2), (r3.Corners, 1)] {
+    assert r3.measure(r3.label(m, pair.0)?, pitch)?.len() == pair.1
+  }
+  let clean = r3.remove_small(r3.label(m, r3.Edges)?, 2)?
+  assert clean.data[0] && clean.data[4] && !clean.data[17]
+  let wrap = r3.mask(3, 2, 1, [false, false, true, true, false, false])?
+  assert r3.label(wrap, r3.Corners)?.data == [0, 0, 1, 2, 0, 0]
+  Ok(())
+}
+
+@test fn physical_measurements() -> Result[Unit, String] {
+  let mut values = Array.filled(64, 0.0)
+  for z in 1..=2 {
+    for y in 1..=2 {
+      for x in 1..=2 {
+        values[(z * 4 + y) * 4 + x] = 30.0
+      }
+    }
+  }
+  values[0] = 20.0
+  let v = vol.create(4, 4, 4, values)?
+  assert r3.otsu(v)? == r3.threshold(v, 10.0)?
+  let ids = r3.label(r3.otsu(v)?, r3.Faces)?
+  let result = r3.measure(ids, vol.spacing(1.0, 2.0, 3.0)?)?
+  assert result.len() == 2 && result[0].touches_border && result[0].surface == 22.0
+  let q = result[1]
+  assert q.voxels == 8 && q.volume == 48.0 && q.surface == 88.0 && !q.touches_border
+  assert q.cx == 1.5 && q.cy == 1.5 && q.cz == 1.5 && q.width == 2 && q.height == 2 && q.depth == 2
+  assert (q.diameter - 4.509006607147306).abs() < 1e-10
+  assert vol.spacing(0.0, 1.0, 1.0).is_err()
+  Ok(())
+}
+
+fn close(a: Array[F64], b: Array[F64]) -> Bool {
+  if a.len() != b.len() {
+    return false
+  }
+  for i in 0..<a.len() { if (a[i] - b[i]).abs() > 1e-9 {
+    return false
+  }
+  }
+  true
+}
+
+@test fn fft_roundtrip() -> Result[Unit, String] {
+  let v = vol.create(5, 3, 2, (0..<30).map(fn(i: Int) { (i % 7).to_f64() - 2.0 }).collect())?
+  let spec = freq.fft3(v)?
+  assert close(freq.ifft3(spec)?.data, v.data)
+  assert freq.ifft2(spec).is_err()
+  let power = freq.power(spec, true)?
+  let mut total = 0.0
+  let mut ms = 0.0
+  let mut mean = 0.0
+  for x in power.data { total += x }
+  for x in v.data { ms += x * x / 30.0
+    mean += x / 30.0
+  }
+  assert (total - ms).abs() < 1e-9
+  assert (vol.at(power, 2, 1, 1)? - mean * mean).abs() < 1e-9
+  let p = vol.slice(v, vol.Z, 0)?
+  assert close(freq.ifft2(freq.fft2(p)?)?.data, p.data)
+  Ok(())
+}
+
+@test fn frequency_response() -> Result[Unit, String] {
+  let p = g.Plane.new(4, 2, [4.0, 2.0, 4.0, 2.0, 4.0, 2.0, 4.0, 2.0])?
+  let constant = Array.filled(8, 3.0)
+  assert close(freq.filter2(p, 1.0, 1.0, freq.Low(0.3), freq.Ideal)?.data, constant)
+  assert close(freq.filter2(p, 2.0, 1.0, freq.Low(0.3), freq.Ideal)?.data, p.data)
+  let expected = [3.5, 2.5, 3.5, 2.5, 3.5, 2.5, 3.5, 2.5]
+  assert close(freq.filter2(p, 1.0, 1.0, freq.Low(0.5), freq.Butterworth(3))?.data, expected)
+  for profile in [freq.Ideal, freq.Gaussian, freq.Butterworth(2)] {
+    let a = freq.filter2(p, 1.0, 1.0, freq.Band(0.2, 0.6), profile)?
+    let b = freq.filter2(p, 1.0, 1.0, freq.Stop(0.2, 0.6), profile)?
+    for i in 0..<8 {
+      assert (a.data[i] + b.data[i] - p.data[i]).abs() < 1e-9
+    }
+  }
+  let v = vol.stack([p, g.Plane.new(4, 2, constant)?])?
+  let q = freq.filter3(v, vol.spacing(2.0, 2.0, 1.0)?, freq.Low(0.3), freq.Ideal)?
+  assert close(q.data, expected.concat(expected))
+  assert freq.filter2(p, 1.0, 1.0, freq.High(0.0), freq.Gaussian).is_err()
+  assert freq.filter2(p, 1.0, 1.0, freq.High(1.0), freq.Butterworth(0)).is_err()
+  Ok(())
+}
+
+@test fn reject_dc() -> Result[Unit, String] {
+  let p = g.Plane.new(7, 5, Array.filled(35, 15.0))?
+  assert close(freq.filter2(p, 1.0, 1.0, freq.High(0.1), freq.Ideal)?.data, Array.filled(35, 0.0))
+  Ok(())
+}

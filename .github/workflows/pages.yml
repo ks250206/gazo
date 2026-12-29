@@ -34,7 +34,8 @@ jobs:
           (cd examples/matching && shiki run) > "$RUNNER_TEMP/matching"
           (cd examples/folder && shiki run --policy policy.json)
           (cd examples/augmentation && shiki run) > "$RUNNER_TEMP/augmentation"
-          node scripts/docs.mjs "$RUNNER_TEMP/matching" "$RUNNER_TEMP/augmentation" < "$RUNNER_TEMP/vision"
+          (cd examples/volume && shiki run) > "$RUNNER_TEMP/volume"
+          node scripts/docs.mjs "$RUNNER_TEMP/matching" "$RUNNER_TEMP/augmentation" "$RUNNER_TEMP/volume" < "$RUNNER_TEMP/vision"
           git diff --exit-code -- docs/data.js
       - uses: actions/upload-pages-artifact@v5
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

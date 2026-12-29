@@ -1,0 +1,70 @@
+import std.tiff as tif
+import gazo as g
+import gazo.volume as vol
+import gazo.regions3d as r3
+import gazo.precision as raw
+import gazo.frequency as freq
+
+fn square(x: Int) -> Int { x * x }
+
+fn scene() -> Result[vol.Volume, String] {
+  let mut values: Array[F64] = []
+  for z in 0..<16 {
+    for y in 0..<28 {
+      for x in 0..<40 {
+        let sphere = square(x - 10) + square(y - 10) + square(z - 8)
+        let ellipsoid = square(x - 28) + 4 * square(y - 9) + 4 * square(z - 6)
+        let small = square(x - 24) + square(y - 20) + square(z - 10)
+        let value = if sphere <= 49 { 52000 - 400 * sphere }
+        else if ellipsoid <= 64 { 42000 - 250 * ellipsoid }
+        else if small <= 16 { 62000 - 600 * small }
+        else { 0 }
+        values = values.push(value.to_f64())
+      }
+    }
+  }
+  vol.create(40, 28, 16, values)
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let source = scene()?
+  let bytes = raw.encode_tiff(source, raw.U16, tif.Deflate)?
+  let v = raw.decode_tiff(bytes)?.voxels
+  assert v == source
+  let ids = r3.label(r3.otsu(v)?, r3.Faces)?
+  let regions = r3.measure(ids, vol.spacing(1.0, 1.0, 1.0)?)?
+  assert regions.len() == 3
+  let mip = vol.project(v, vol.Z, vol.Maximum)?
+  println(v.data)
+  println(ids.data)
+  println(mip.data)
+  println(vol.project(v, vol.Z, vol.Mean)?.data)
+  for r in regions {
+    println([r.id, r.voxels, r.surface.to_int().unwrap()])
+  }
+
+  // A four-pixel periodic stripe, with a spectral peak at 0.25 cycles/px.
+  let mut pixels: Array[F64] = []
+  for i in 0..<mip.data.len() {
+    let stripe = [12000.0, 0.0, -12000.0, 0.0]
+    pixels = pixels.push(13000.0 + mip.data[i] + stripe[i % 4])
+  }
+  let noisy = g.Plane.new(40, 28, pixels)?
+  let spec = freq.fft2(noisy)?
+  let power = freq.power(spec, true)?
+  let filtered = freq.filter(spec, vol.spacing(1.0, 1.0, 1.0)?, freq.Stop(0.23, 0.27), freq.Ideal)?
+  let clean = freq.ifft2(filtered)?
+  let mut before = 0.0
+  let mut after = 0.0
+  for i in 0..<pixels.len() {
+    let target = 13000.0 + mip.data[i]
+    before += (pixels[i] - target).abs()
+    after += (clean.data[i] - target).abs()
+  }
+  assert after < before
+  println(pixels)
+  println(power.data)
+  println(clean.data)
+  println([before / 1120.0, after / 1120.0])
+  Ok(())
+}

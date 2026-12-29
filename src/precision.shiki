@@ -1,0 +1,79 @@
+import std.image as im
+import std.tiff as tif
+import raster.{Plane}
+import volume as vol
+
+pub enum DType { U8, U16, I16, F32, F64 }
+pub struct Stack { pub voxels: vol.Volume, pub dtype: DType }
+
+fn dtype(p: tif.Page) -> Result[DType, String] {
+  if p.samples != 1 || p.photometric != 1 {
+    return Err("expected single-channel BlackIsZero TIFF")
+  }
+  match (p.format, p.bits) {
+    (tif.Unsigned, 8) => Ok(U8),
+    (tif.Unsigned, 16) => Ok(U16),
+    (tif.Signed, 16) => Ok(I16),
+    (tif.Float, 32) => Ok(F32),
+    (tif.Float, 64) => Ok(F64),
+    _ => Err("unsupported TIFF sample type"),
+  }
+}
+
+fn page(p: Plane, kind: DType) -> Result[tif.Page, String] {
+  let (bits, format) = match kind {
+    U8 => (8, tif.Unsigned),
+    U16 => (16, tif.Unsigned),
+    I16 => (16, tif.Signed),
+    F32 => (32, tif.Float),
+    F64 => (64, tif.Float),
+  }
+  for x in p.data {
+    let ok = match kind {
+      U8 => x >= 0.0 && x <= 255.0 && x.floor() == x,
+      U16 => x >= 0.0 && x <= 65535.0 && x.floor() == x,
+      I16 => x >= -32768.0 && x <= 32767.0 && x.floor() == x,
+      F32 => x.abs() <= 3.4028234663852886e38,
+      F64 => x.is_finite(),
+    }
+    if !ok {
+      return Err("sample out of range or fractional integer")
+    }
+  }
+  tif.image(p.width, p.height, 1, bits, format, p.data)
+}
+
+/// Scalar Image formats Gray8, Gray16 and F32 retain their numeric range.
+pub fn from_image(image: im.Image) -> Result[Plane, String] {
+  let p = tif.from_image(image)?
+  dtype(p)?
+  Plane.new(p.width, p.height, p.data)
+}
+pub fn to_image(p: Plane, kind: DType) -> Result[im.Image, String] {
+  tif.to_image(page(p, kind)?)
+}
+
+pub fn decode_tiff(bytes: Array[Int]) -> Result[Stack, String] {
+  let pages = tif.decode(bytes)?
+  if pages.is_empty() {
+    return Err("empty TIFF")
+  }
+  let kind = dtype(pages[0])?
+  let mut slices: Array[Plane] = []
+  for p in pages {
+    if dtype(p)? != kind {
+      return Err("mixed sample types")
+    }
+    slices = slices.push(Plane.new(p.width, p.height, p.data)?)
+  }
+  Ok(Stack { voxels: vol.stack(slices)?, dtype: kind })
+}
+
+pub fn encode_tiff(v: vol.Volume, kind: DType, compression: tif.Compression) -> Result[Array[Int], String] {
+  if v.depth > tif.max_pages() {
+    return Err("too many TIFF pages")
+  }
+  let mut pages: Array[tif.Page] = []
+  for z in 0..<v.depth { pages = pages.push(page(vol.slice(v, vol.Z, z)?, kind)?) }
+  tif.encode(pages, compression, tif.LittleEndian)
+}

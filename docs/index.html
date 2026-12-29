@@ -18,14 +18,59 @@
 <main>
 <section class="hero">
 <div>
-<div class="eyebrow">SHIKI &nbsp; / &nbsp; GAZO &nbsp; 0.8.0</div>
+<div class="eyebrow">SHIKI &nbsp; / &nbsp; GAZO &nbsp; 0.9.0</div>
 <h1>gazo<span>画像</span></h1>
-<h2>画像を読み、分けて、測る。</h2>
-<p>Shiki の画像処理ライブラリ。画像と一緒に、物体の枠やキーポイント、二値マスクを変換できます。作例でシードを切り替えると、同じ画像から作った学習データを比較できます。</p>
+<h2>画像を重ね、立体を測る。</h2>
+<p>Shiki の画像処理ライブラリ。16枚の断面を重ねると、どんな形が見えるでしょうか。3D表示と断面を切り替えて、球と楕円体の広がりを比べてみてください。</p>
 <a class="cta" href="#start">使ってみる <span>↓</span></a>
 </div>
+<figure id="volume">
+<div class="strip"><b>01 &nbsp; / &nbsp; 3D 領域分割</b><span>40 × 28 × 16</span></div>
+<canvas width="970" height="610" aria-label="球2つと楕円体1つを3色で示した立体と、同じ画像の断面・投影を切り替えて表示"></canvas>
+<div class="switch" role="group" aria-label="ボリュームの表示方法">
+<button aria-pressed="true">3D 表示</button><button>断面</button><button>最大値投影</button><button>平均値投影</button>
+</div>
+<div class="depth"><label for="depth">断面の位置</label><input id="depth" type="range" min="0" max="15" value="8"><output for="depth">Z = 8</output></div>
+<figcaption aria-live="polite"></figcaption>
+</figure>
+</section>
+<section id="start">
+<div class="eyebrow">01 &nbsp; / &nbsp; QUICK START</div>
+<h2>16枚の断面から体積を求める</h2>
+<p><a href="https://github.com/ks250206/shiki-lang/releases/tag/v0.14.0">Shiki 0.14.0</a> を用意して、合成画像を使ったサンプルを実行します。外部画像は不要です。</p>
+<pre><code>git clone https://github.com/ks250206/gazo.git
+cd gazo/examples/volume
+shiki run</code></pre>
+<p>別の Shiki プロジェクトから使う場合は、隣に gazo を置き、<code>shiki add gazo --path ../gazo</code> で追加します。</p>
+<p><a href="#volume">冒頭の立体</a>は、16ビットのマルチページ TIFF に保存した合成画像を読み戻して作りました。スライダーで Z を動かすと、その位置の断面が表示されます。最大値投影と平均値投影は、奥行き方向の16個の値を1画素にまとめた画像です。</p>
+<pre><code><em>import</em> gazo.precision <em>as</em> raw
+<em>import</em> gazo.volume <em>as</em> vol
+<em>import</em> gazo.regions3d <em>as</em> r3
+
+<em>fn</em> measure(bytes: Array[Int]) -> Result[Array[r3.Region], String] {
+  <em>let</em> v = raw.decode_tiff(bytes)?.voxels
+  <em>let</em> ids = r3.label(r3.otsu(v)?, r3.Faces)?
+  r3.measure(ids, vol.spacing(1.0, 1.0, 1.0)?)
+}</code></pre>
+<p>全断面に共通のしきい値を大津法で求め、面で接するボクセルを同じ領域にまとめます。緑の球は1,419、青の楕円体は513、オレンジの球は257ボクセルです。体積は個数に X・Y・Z 各方向の間隔を掛けて求めます。表面積は外に露出した面の合計です。</p>
+<h2>周期的な縞を周波数で取り除く</h2>
+<figure id="frequency">
+<div class="strip"><b>02 &nbsp; / &nbsp; 周波数フィルタ</b><span>2D FFT</span></div>
+<canvas width="40" height="28" aria-label="縞のある画像とそのパワースペクトル、帯域阻止後の画像、処理前後の差"></canvas>
+<div class="switch" role="group" aria-label="周波数フィルタの処理段階">
+<button aria-pressed="true">縞あり</button><button>スペクトル</button><button>処理後</button><button>差分</button>
+</div>
+<figcaption aria-live="polite"></figcaption>
+</figure>
+<p>最大値投影に4画素周期の縦縞を加えました。スペクトル中央の左右にある明るい点が、縞に対応する周波数です。1画素あたり0.25周期の前後を取り除きます。</p>
+<pre><code><em>import</em> gazo.frequency <em>as</em> freq
+
+<em>let</em> clean = freq.filter2(noisy, 1.0, 1.0, freq.Stop(0.23, 0.27), freq.Ideal)?</code></pre>
+<div class="error-summary"><span>縞を加える前の画像との平均絶対誤差</span><strong id="mae"></strong></div>
+<p>縞は弱まりますが、同じ周波数帯の輪郭成分も失われます。「差分」で処理前後の変化を確認できます。<a href="https://github.com/ks250206/gazo/blob/main/examples/volume/src/main.shiki">3D計測と周波数処理のコード ↗</a></p>
+<h2>画像と教師データを一緒に変換する</h2>
 <figure id="augmentation">
-<div class="strip"><b>01 &nbsp; / &nbsp; データ拡張</b><span>64 × 48 px</span></div>
+<div class="strip"><b>03 &nbsp; / &nbsp; データ拡張</b><span>64 × 48 px</span></div>
 <div class="comparison"><span>変換前</span><span>変換後</span></div>
 <canvas width="1056" height="384" aria-label="矢印と円の変換前後で、物体を囲む枠とキーポイントを比較"></canvas>
 <div class="switch" role="group" aria-label="データ拡張のシードとマスク">
@@ -33,16 +78,7 @@
 </div>
 <figcaption aria-live="polite"></figcaption>
 </figure>
-</section>
-<section id="start">
-<div class="eyebrow">01 &nbsp; / &nbsp; QUICK START</div>
-<h2>画像と教師データを一緒に変換する</h2>
-<p><a href="https://github.com/ks250206/shiki-lang/releases/tag/v0.14.0">Shiki 0.14.0</a> を用意して、合成画像を使ったサンプルを実行します。外部画像は不要です。</p>
-<pre><code>git clone https://github.com/ks250206/gazo.git
-cd gazo/examples/augmentation
-shiki run</code></pre>
-<p>別の Shiki プロジェクトから使う場合は、隣に gazo を置き、<code>shiki add gazo --path ../gazo</code> で追加します。</p>
-<p><a href="#augmentation">最初のデモ</a>は、左右反転、アフィン変換、色調整を組み合わせた<a href="https://github.com/ks250206/gazo/blob/main/examples/augmentation/src/main.shiki">実行例</a>です。「マスク」を押すと seed 42 の前景を確認できます。画像には双一次補間、マスクには最近傍補間を使います。</p>
+<p><a href="#augmentation">データ拡張のデモ</a>は、左右反転、アフィン変換、色調整を組み合わせた<a href="https://github.com/ks250206/gazo/blob/main/examples/augmentation/src/main.shiki">実行例</a>です。「マスク」を押すと seed 42 の前景を確認できます。画像には双一次補間、マスクには最近傍補間を使います。</p>
 <pre><code><em>import</em> gazo.augment <em>as</em> aug
 <em>import</em> gazo.targets <em>as</em> gt
 
@@ -58,7 +94,7 @@ shiki run --policy policy.json</code></pre>
 <p>出力はクラス名、入力の形状 <code>[4, 3, 8, 8]</code>（枚数、チャンネル数、高さ、幅）、各画像の分類ラベルです。</p>
 <h2>画像の移動量を推定する</h2>
 <figure id="matching">
-<div class="strip"><b>02 &nbsp; / &nbsp; 特徴点マッチング</b><span>ORB + RANSAC</span></div>
+<div class="strip"><b>04 &nbsp; / &nbsp; 特徴点マッチング</b><span>ORB + RANSAC</span></div>
 <canvas width="1344" height="512" aria-label="左の画像と右の画像の間で対応する特徴点を線で結んだ図"></canvas>
 <div class="switch" role="group" aria-label="対応点の表示">
 <button>原画像</button><button>全候補</button><button aria-pressed="true">一致</button><button>外れ値</button>
@@ -80,7 +116,7 @@ shiki run --policy policy.json</code></pre>
 <p>ORB で特徴点を検出し、相互に最も近い候補を残します。次に RANSAC で相似変換を推定し、予測した位置から1画素以内の対応だけを採用します。外れ値には別の動きをした点と、誤って対応付けた点の両方が含まれます。<a href="https://github.com/ks250206/gazo/blob/main/examples/matching/src/main.shiki">実行例 ↗</a></p>
 <h2>移動を補正して差分を見る</h2>
 <figure id="alignment">
-<div class="strip"><b>03 &nbsp; / &nbsp; 位置合わせ</b><span>ORB + RANSAC</span></div>
+<div class="strip"><b>05 &nbsp; / &nbsp; 位置合わせ</b><span>ORB + RANSAC</span></div>
 <div class="comparison"><span>補正前</span><span>補正後</span></div>
 <canvas width="168" height="64" aria-label="位置補正の前後で2枚の画像を比較。右側ではリングだけにずれが残ります"></canvas>
 <div class="switch" role="group" aria-label="位置合わせの比較">
@@ -109,7 +145,7 @@ shiki run --policy policy.json</code></pre>
   measure.regions(labels, 2.0, 2.0)
 }</code></pre>
 <figure id="circles">
-<div class="strip"><b>04 &nbsp; / &nbsp; 接触した円の分離</b><span>43 × 25 px</span></div>
+<div class="strip"><b>06 &nbsp; / &nbsp; 接触した円の分離</b><span>43 × 25 px</span></div>
 <canvas width="43" height="25" aria-label="左右で接触した2つの円を使った粒子分離の作例"></canvas>
 <div class="switch" aria-label="処理段階" role="group">
 <button>原画像</button><button>連結成分</button><button>距離変換</button><button aria-pressed="true">Watershed</button>
@@ -123,7 +159,7 @@ shiki run --policy policy.json</code></pre>
 <div class="eyebrow">02 &nbsp; / &nbsp; MEASURE</div>
 <h2>輪郭から形を読み取る</h2>
 <figure id="vision">
-<div class="strip"><b>05 &nbsp; / &nbsp; 形状の計測</b><span>80 × 45 px</span></div>
+<div class="strip"><b>07 &nbsp; / &nbsp; 形状の計測</b><span>80 × 45 px</span></div>
 <canvas width="80" height="45" aria-label="左から青いリング、緑の斜めの棒、オレンジの円"></canvas>
 <div class="switch" role="group" aria-label="形状の計測">
 <button>原画像</button><button>Sobel</button><button>二値化</button><button aria-pressed="true">領域分割</button>
@@ -141,16 +177,21 @@ shiki run --policy policy.json</code></pre>
 <em>let</em> clean = morph.remove_small(mask, 10, true)?
 <em>let</em> ids = s.label(clean, true)?
 <em>let</em> shapes = m.shapes(ids, Some(field), 1.0, 1.0)?</code></pre>
-<p>5つのデモはいずれも Shiki で計算した結果の切り替え表示です。<a href="https://github.com/ks250206/gazo/blob/main/examples/vision/src/main.shiki">形状計測のコードを見る ↗</a></p>
+<p>7つのデモは Shiki で計算した画像やラベルを使っています。<a href="https://github.com/ks250206/gazo/blob/main/examples/vision/src/main.shiki">形状計測のコードを見る ↗</a></p>
 </section>
 <section id="api">
 <div class="eyebrow">03 &nbsp; / &nbsp; MODULES</div>
 <h2>目的から探す</h2>
 <p>関数名や引数の型で絞り込めます。各行からソースを開けます。</p>
 <label for="query">関数を検索</label> <span id="count" aria-live="polite"></span>
-<input type="search" id="query" placeholder="例　augment、image_folder、Plane">
+<input type="search" id="query" placeholder="例　fft3、volume、Plane">
 <div id="results"></div>
 <dl>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/nd.shiki">gazo.nd ↗</a></dt><dd>多次元画像の任意の軸から時刻やチャンネルを選択し、3次元の Volume や2次元の Plane に変換します。</dd>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/precision.shiki">gazo.precision ↗</a></dt><dd>16ビット整数や浮動小数点の値を保持したまま、単一チャンネルのマルチページ TIFF を読み書きします。</dd>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/volume.shiki">gazo.volume ↗</a></dt><dd>断面を重ね、X・Y・Z 各方向の断面を取り出します。直方体の切り出しと最大値・最小値・平均値の投影に対応。</dd>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/regions3d.shiki">gazo.regions3d ↗</a></dt><dd>大津法と固定しきい値による二値化、6・18・26近傍での領域分割、体積・表面積・重心・外接直方体の計測。</dd>
+<dt><a href="https://github.com/ks250206/gazo/blob/main/src/frequency.shiki">gazo.frequency ↗</a></dt><dd>2D・3D FFT、逆変換、パワースペクトル。ボクセル間隔を指定して低域・高域・帯域通過・帯域阻止フィルタを適用します。</dd>
 <dt><a href="https://github.com/ks250206/gazo/blob/main/src/augment.shiki">gazo.augment ↗</a></dt><dd>シードで再現できる切り抜き、反転、回転、色調整、ノイズ、部分消去と RandAugment。plan と replay で同じ変換を繰り返せます。</dd>
 <dt><a href="https://github.com/ks250206/gazo/blob/main/src/targets.shiki">gazo.targets ↗</a></dt><dd>RGB8 画像に二値マスク、物体の枠、キーポイントを添えて、一緒に座標を変換します。</dd>
 <dt><a href="https://github.com/ks250206/gazo/blob/main/src/datasets.shiki">gazo.datasets ↗</a></dt><dd>フォルダから分類用データを索引化し、指定したバッチの画像を読み込みます。collate で標準化済みの NCHW 入力とラベルを返します。</dd>
@@ -192,6 +233,6 @@ shiki run --policy policy.json</code></pre>
 <p>この例では左右反転してから時計回りに90度回転します。<code>normalize</code> は RGB 値を 255 で割り、指定した平均と標準偏差で標準化します。出力は NCHW 順の <code>std.nn.Batch</code> で、上限は合計 1,048,576 要素です。</p>
 </section>
 </main>
-<footer>gazo &nbsp; / &nbsp; v0.8.0 <a href="https://github.com/ks250206/gazo/blob/main/LICENSE">MIT License ↗</a></footer>
+<footer>gazo &nbsp; / &nbsp; v0.9.0 <a href="https://github.com/ks250206/gazo/blob/main/LICENSE">MIT License ↗</a></footer>
 </body>
 </html>

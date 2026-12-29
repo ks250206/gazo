@@ -1,0 +1,163 @@
+import std.fft as ft
+import volume as vol
+import raster.{Plane}
+
+/// Full complex spectrum, DC first, X contiguous. Planes have depth 1.
+pub struct Spectrum {
+  pub width: Int, pub height: Int, pub depth: Int, pub bins: Array[Complex[F64]],
+  invariant width > 0 && height > 0 && depth > 0 && bins.len() % width == 0 && bins.len() / width % height == 0 && bins.len() / width / height == depth
+}
+pub enum Profile { Ideal, Gaussian, Butterworth(Int) }
+pub enum Pass { Low(F64), High(F64), Band(F64, F64), Stop(F64, F64) }
+
+fn transform(w: Int, h: Int, d: Int, bins: Array[Complex[F64]], inverse: Bool) -> Result[Array[Complex[F64]], String] {
+  let mut planes: Array[Array[Array[Complex[F64]]]] = []
+  for z in 0..<d {
+    let mut rows: Array[Array[Complex[F64]]] = []
+    for y in 0..<h {
+      let start = (z * h + y) * w
+      rows = rows.push(bins.slice(start, start + w).ok_or("invalid spectrum")?)
+    }
+    planes = planes.push(rows)
+  }
+  let result = if d == 1 {
+    [if inverse { ft.ifft2(planes[0])? } else { ft.fft2(planes[0])? }]
+  } else if inverse { ft.ifft3(planes)? } else { ft.fft3(planes)? }
+  let mut data: Array[Complex[F64]] = []
+  for plane in result {
+    for row in plane {
+      for v in row {
+        if !v.real().is_finite() || !v.imag().is_finite() {
+          return Err("nonfinite transform")
+        }
+        data = data.push(v)
+      }
+    }
+  }
+  Ok(data)
+}
+
+pub fn fft3(v: vol.Volume) -> Result[Spectrum, String] {
+  let input = v.data.iter().map(fn(x: F64) { Complex(x, 0.0) }).collect()
+  let mut bins = transform(v.width, v.height, v.depth, input, false)?
+  // Real input implies conjugate pairs. Enforce this before a high-pass
+  // filter can leave only roundoff in an otherwise empty spectrum.
+  let area = v.width * v.height
+  for i in 0..<bins.len() {
+    let x = (v.width - i % v.width) % v.width
+    let y = (v.height - i / v.width % v.height) % v.height
+    let z = (v.depth - i / area) % v.depth
+    let j = z * area + y * v.width + x
+    if i > j { continue }
+    let avg = bins[i].scale(0.5) + bins[j].conj().scale(0.5)
+    bins[i] = avg
+    bins[j] = avg.conj()
+  }
+  Spectrum.try_from(v.width, v.height, v.depth, bins)
+}
+
+pub fn fft2(p: Plane) -> Result[Spectrum, String] {
+  fft3(vol.create(p.width, p.height, 1, p.data)?)
+}
+
+/// Reject non-real inverses rather than silently discarding phase information.
+pub fn ifft3(s: Spectrum) -> Result[vol.Volume, String] {
+  let values = transform(s.width, s.height, s.depth, s.bins, true)?
+  let mut peak = 0.0
+  let mut residual = 0.0
+  let mut data: Array[F64] = []
+  for v in values {
+    peak = peak.max(v.real().abs())
+    residual = residual.max(v.imag().abs())
+    data = data.push(v.real())
+  }
+  if residual > 1e-9 * peak.max(1e-300) {
+    return Err("inverse is not real")
+  }
+  vol.create(s.width, s.height, s.depth, data)
+}
+
+pub fn ifft2(s: Spectrum) -> Result[Plane, String] {
+  if s.depth != 1 {
+    return Err("expected 2D spectrum")
+  }
+  Plane.new(s.width, s.height, ifft3(s)?.data)
+}
+
+/// Per-bin power. The sum equals the input mean square (Parseval).
+pub fn power(s: Spectrum, centered: Bool) -> Result[vol.Volume, String] {
+  let mut values = Array.filled(s.bins.len(), 0.0)
+  let n = s.bins.len().to_f64()
+  for i in 0..<s.bins.len() {
+    let a = s.bins[i].abs() / n
+    let mut j = i
+    if centered {
+      let x = (i % s.width + s.width / 2) % s.width
+      let y = (i / s.width % s.height + s.height / 2) % s.height
+      let z = (i / (s.width * s.height) + s.depth / 2) % s.depth
+      j = (z * s.height + y) * s.width + x
+    }
+    values[j] = a * a
+  }
+  vol.create(s.width, s.height, s.depth, values)
+}
+
+fn valid(x: F64) -> Bool { x > 0.0 && x.is_finite() }
+fn low(r: F64, cut: F64, profile: Profile) -> F64 {
+  let t = r / cut
+  match profile {
+    Ideal => if r <= cut { 1.0 } else { 0.0 },
+    Gaussian => (-0.5 * t * t).exp(),
+    Butterworth(order) => 1.0 / (1.0 + t.pow((2 * order).to_f64())),
+  }
+}
+fn gain(r: F64, pass: Pass, profile: Profile) -> F64 {
+  match pass {
+    Low(c) => low(r, c, profile),
+    High(c) => 1.0 - low(r, c, profile),
+    Band(a, b) => (1.0 - low(r, a, profile)) * low(r, b, profile),
+    Stop(a, b) => 1.0 - (1.0 - low(r, a, profile)) * low(r, b, profile),
+  }
+}
+
+/// Radial frequency in cycles per physical unit, accounting for anisotropic sampling.
+pub fn filter(s: Spectrum, pitch: vol.Spacing, pass: Pass, profile: Profile) -> Result[Spectrum, String] {
+  let ok = match pass {
+    Low(c) => valid(c),
+    High(c) => valid(c),
+    Band(a, b) => valid(a) && valid(b) && a < b,
+    Stop(a, b) => valid(a) && valid(b) && a < b,
+  }
+  if !ok {
+    return Err("invalid frequency cutoff")
+  }
+  if let Butterworth(order) = profile {
+    if order < 1 || order > 32 {
+      return Err("expected Butterworth order 1..32")
+    }
+  }
+  let fx = ft.fftfreq(s.width, pitch.x)?
+  let fy = ft.fftfreq(s.height, pitch.y)?
+  let fz = ft.fftfreq(s.depth, pitch.z)?
+  let mut bins: Array[Complex[F64]] = []
+  for z in fz {
+    for y in fy {
+      let yz = y.hypot(z)
+      for x in fx {
+        let r = x.hypot(yz)
+        if !r.is_finite() {
+          return Err("frequency out of range")
+        }
+        bins = bins.push(s.bins[bins.len()].scale(gain(r, pass, profile)))
+      }
+    }
+  }
+  Spectrum.try_from(s.width, s.height, s.depth, bins)
+}
+
+pub fn filter2(p: Plane, dx: F64, dy: F64, pass: Pass, profile: Profile) -> Result[Plane, String] {
+  ifft2(filter(fft2(p)?, vol.spacing(dx, dy, 1.0)?, pass, profile)?)
+}
+pub fn filter3(v: vol.Volume, pitch: vol.Spacing, pass: Pass, profile: Profile) -> Result[vol.Volume, String] {
+  ifft3(filter(fft3(v)?, pitch, pass, profile)?)
+}

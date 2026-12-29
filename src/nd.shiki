@@ -1,0 +1,75 @@
+import volume as vol
+import raster.{Plane}
+
+/// Row-major scalar images, for example [time, channel, z, y, x].
+pub struct ImageND { pub shape: Array[Int], pub data: Array[F64] }
+fn count(shape: Array[Int]) -> Result[Int, String] {
+  if shape.len() < 2 {
+    return Err("expected at least two axes")
+  }
+  let mut n = 1
+  for d in shape {
+    if d < 1 || n > Int.MAX / d {
+      return Err("invalid axis length")
+    }
+    n *= d
+  }
+  Ok(n)
+}
+
+pub fn image(shape: Array[Int], data: Array[F64]) -> Result[ImageND, String] {
+  if count(shape)? != data.len() {
+    return Err("shape mismatch")
+  }
+  for x in data { if !x.is_finite() {
+    return Err("nonfinite element")
+  }
+  }
+  Ok(ImageND { shape, data })
+}
+pub fn at(src: ImageND, indices: Array[Int]) -> Result[F64, String] {
+  if count(src.shape)? != src.data.len() || indices.len() != src.shape.len() {
+    return Err("shape mismatch")
+  }
+  let mut i = 0
+  for axis in 0..<indices.len() {
+    let k = indices[axis]
+    if k < 0 || k >= src.shape[axis] {
+      return Err("index out of bounds")
+    }
+    i = i * src.shape[axis] + k
+  }
+  Ok(src.data[i])
+}
+
+/// Fix any one axis and retain the relative order of the others.
+pub fn select(src: ImageND, axis: Int, index: Int) -> Result[ImageND, String] {
+  if count(src.shape)? != src.data.len() || src.shape.len() < 3 || axis < 0 || axis >= src.shape.len() || index < 0 || index >= src.shape[axis] {
+    return Err("invalid selection")
+  }
+  let mut shape: Array[Int] = []
+  let mut step = 1
+  for k in 0..<src.shape.len() {
+    if k != axis { shape = shape.push(src.shape[k]) }
+    if k > axis { step *= src.shape[k] }
+  }
+  let block = step * src.shape[axis]
+  let mut data: Array[F64] = []
+  for outer in 0..<(src.data.len() / block) {
+    let start = outer * block + index * step
+    for j in 0..<step { data = data.push(src.data[start + j]) }
+  }
+  image(shape, data)
+}
+pub fn volume(src: ImageND) -> Result[vol.Volume, String] {
+  if src.shape.len() != 3 {
+    return Err("expected ZYX")
+  }
+  vol.create(src.shape[2], src.shape[1], src.shape[0], src.data)
+}
+pub fn plane(src: ImageND) -> Result[Plane, String] {
+  if src.shape.len() != 2 {
+    return Err("expected YX")
+  }
+  Plane.new(src.shape[1], src.shape[0], src.data)
+}

@@ -1,0 +1,101 @@
+import raster.{Plane}
+
+/// Row-major scalar data with x contiguous, then y, then z.
+pub struct Volume {
+  pub width: Int, pub height: Int, pub depth: Int, pub data: Array[F64],
+  invariant width > 0 && height > 0 && depth > 0 && data.len() % width == 0 && data.len() / width % height == 0 && data.len() / width / height == depth
+}
+pub struct Spacing { pub x: F64, pub y: F64, pub z: F64 }
+pub enum Axis { X, Y, Z }
+pub enum Projection { Minimum, Maximum, Mean }
+
+pub fn spacing(x: F64, y: F64, z: F64) -> Result[Spacing, String] {
+  if !(x > 0.0 && y > 0.0 && z > 0.0 && x.is_finite() && y.is_finite() && z.is_finite()) {
+    return Err("expected positive finite spacing")
+  }
+  Ok(Spacing { x, y, z })
+}
+
+pub fn create(width: Int, height: Int, depth: Int, data: Array[F64]) -> Result[Volume, String] {
+  for x in data { if !x.is_finite() {
+    return Err("nonfinite voxel")
+  }
+  }
+  Volume.try_from(width, height, depth, data)
+}
+
+pub fn stack(planes: Array[Plane]) -> Result[Volume, String] {
+  if planes.is_empty() {
+    return Err("empty stack")
+  }
+  let mut data: Array[F64] = []
+  for p in planes {
+    if p.width != planes[0].width || p.height != planes[0].height {
+      return Err("inconsistent slice size")
+    }
+    for value in p.data { data = data.push(value) }
+  }
+  create(planes[0].width, planes[0].height, planes.len(), data)
+}
+
+pub fn at(v: Volume, x: Int, y: Int, z: Int) -> Result[F64, String] {
+  if x < 0 || x >= v.width || y < 0 || y >= v.height || z < 0 || z >= v.depth {
+    return Err("voxel out of bounds")
+  }
+  Ok(v.data[(z * v.height + y) * v.width + x])
+}
+
+// Plane axes are (x,y), (x,z), (y,z) for normals Z, Y and X.
+fn layout(v: Volume, axis: Axis) -> (Int, Int, Int, Int, Int, Int) {
+  let area = v.width * v.height
+  match axis {
+    Z => (v.width, v.height, v.depth, 1, v.width, area),
+    Y => (v.width, v.depth, v.height, 1, area, v.width),
+    X => (v.height, v.depth, v.width, v.width, area, 1),
+  }
+}
+pub fn slice(v: Volume, axis: Axis, index: Int) -> Result[Plane, String] {
+  let (w, h, n, sx, sy, step) = layout(v, axis)
+  if index < 0 || index >= n {
+    return Err("slice out of bounds")
+  }
+  let mut values: Array[F64] = []
+  for y in 0..<h {
+    for x in 0..<w { values = values.push(v.data[index * step + y * sy + x * sx]) }
+  }
+  Plane.new(w, h, values)
+}
+pub fn project(v: Volume, axis: Axis, mode: Projection) -> Result[Plane, String] {
+  let (w, h, n, sx, sy, step) = layout(v, axis)
+  let mut values: Array[F64] = []
+  for y in 0..<h {
+    for x in 0..<w {
+      let start = y * sy + x * sx
+      let mut result = v.data[start]
+      for k in 1..<n {
+        let value = v.data[start + k * step]
+        result = match mode {
+          Minimum => result.min(value),
+          Maximum => result.max(value),
+          Mean => result * (k.to_f64() / (k + 1).to_f64()) + value / (k + 1).to_f64(),
+        }
+      }
+      values = values.push(result)
+    }
+  }
+  Plane.new(w, h, values)
+}
+
+pub fn crop(v: Volume, x: Int, y: Int, z: Int, w: Int, h: Int, d: Int) -> Result[Volume, String] {
+  if x < 0 || y < 0 || z < 0 || w <= 0 || h <= 0 || d <= 0 || x > v.width - w || y > v.height - h || z > v.depth - d {
+    return Err("invalid subvolume")
+  }
+  let mut values: Array[F64] = []
+  for k in z..<(z + d) {
+    for j in y..<(y + h) {
+      let start = (k * v.height + j) * v.width + x
+      for i in 0..<w { values = values.push(v.data[start + i]) }
+    }
+  }
+  create(w, h, d, values)
+}
