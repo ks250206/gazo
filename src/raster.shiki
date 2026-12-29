@@ -1,0 +1,76 @@
+import std.image as im
+import std.tiff as tif
+
+/// A row-major scalar field. Intensities, edge responses and distances share this layout.
+pub struct Plane {
+  pub width: Int, pub height: Int, pub data: Array[F64],
+  invariant width > 0 && height > 0 && data.len() / width == height && data.len() % width == 0
+}
+pub struct Mask {
+  pub width: Int, pub height: Int, pub data: Array[Bool],
+  invariant width > 0 && height > 0 && data.len() / width == height && data.len() % width == 0
+}
+pub struct Labels {
+  pub width: Int, pub height: Int, pub data: Array[Int],
+  invariant width > 0 && height > 0 && data.len() / width == height && data.len() % width == 0
+}
+
+impl Plane {
+  pub fn new(width: Int, height: Int, data: Array[F64]) -> Result[Self, String] {
+    for v in data { if !v.is_finite() {
+      return Err("expected finite values")
+    }
+    }
+    Plane.try_from(width, height, data)
+  }
+}
+impl Mask {
+  pub fn new(width: Int, height: Int, data: Array[Bool]) -> Result[Self, String] {
+    Mask.try_from(width, height, data)
+  }
+}
+impl Labels {
+  pub fn new(width: Int, height: Int, data: Array[Int]) -> Result[Self, String] {
+    for id in data { if id < 0 || id > data.len() {
+      return Err("label out of range")
+    }
+    }
+    Labels.try_from(width, height, data)
+  }
+}
+
+pub fn gray(image: im.Image) -> Result[Plane, String] {
+  let mono = im.gray1(image)?
+  Plane.new(mono.width, mono.height, mono.pixels.iter().map(fn(x: Int) { x.to_f64() / 255.0 }).collect())
+}
+
+/// PNG/JPEG via std.image. Preserve unsigned TIFF precision until display.
+pub fn decode_gray(bytes: Array[Int]) -> Result[Plane, String] {
+  if bytes.len() >= 4 && ((bytes[0] == 73 && bytes[1] == 73) || (bytes[0] == 77 && bytes[1] == 77)) {
+    let pages = tif.decode(bytes)?
+    if pages.len() != 1 {
+      return Err("expected one TIFF page")
+    }
+    let p = pages[0]
+    if p.samples != 1 || p.format != tif.SampleFormat.Unsigned || (p.photometric != 0 && p.photometric != 1) {
+      return Err("expected unsigned grayscale TIFF")
+    }
+    let top = 2.0.pow(p.bits.to_f64()) - 1.0
+    return Plane.new(p.width, p.height, p.data.iter().map(fn(x: F64) {
+      if p.photometric == 0 { 1.0 - x / top } else { x / top }
+    }).collect())
+  }
+  gray(im.decode(bytes)?)
+}
+
+pub fn preview(field: Plane, low: F64, high: F64) -> Result[im.Image, String] {
+  if !(low < high && (high - low).is_finite()) {
+    return Err("invalid display range")
+  }
+  let mut pixels: Array[Int] = []
+  for v in field.data {
+    let x = (255.0 * ((v - low) / (high - low)).max(0.0).min(1.0)).round().to_int().unwrap()
+    pixels = pixels.push(x).push(x).push(x)
+  }
+  im.rgb(field.width, field.height, pixels)
+}

@@ -1,0 +1,59 @@
+import raster.{Labels}
+import std.math
+
+pub struct Region {
+  pub id: Int, pub pixels: Int, pub area: F64, pub diameter: F64,
+  pub cx: F64, pub cy: F64, pub left: Int, pub top: Int,
+  pub width: Int, pub height: Int, pub touches_border: Bool,
+}
+
+/// Zero-based pixel centers and bounding boxes. Only area and equivalent-circle
+/// diameter are calibrated, with independent x/y sampling pitches.
+pub fn regions(labels: Labels, dx: F64, dy: F64) -> Result[Array[Region], String] {
+  if !(dx > 0.0 && dy > 0.0 && (dx * dy).is_finite() && dx * dy > 0.0) {
+    return Err("invalid pixel spacing")
+  }
+  let mut last = 0
+  for id in labels.data {
+    if id < 0 || id > labels.data.len() {
+      return Err("invalid region id")
+    }
+    last = last.max(id)
+  }
+  let mut counts = Array.filled(last + 1, 0)
+  let mut xs = Array.filled(last + 1, 0.0)
+  let mut ys = Array.filled(last + 1, 0.0)
+  let mut left = Array.filled(last + 1, labels.width)
+  let mut top = Array.filled(last + 1, labels.height)
+  let mut right = Array.filled(last + 1, 0)
+  let mut bottom = Array.filled(last + 1, 0)
+  for i in 0..<labels.data.len() {
+    let k = labels.data[i]
+    if k == 0 { continue }
+    let x = i % labels.width
+    let y = i / labels.width
+    counts[k] = counts[k] + 1
+    xs[k] = xs[k] + x.to_f64()
+    ys[k] = ys[k] + y.to_f64()
+    left[k] = left[k].min(x)
+    top[k] = top[k].min(y)
+    right[k] = right[k].max(x)
+    bottom[k] = bottom[k].max(y)
+  }
+  let mut out: Array[Region] = []
+  for k in 1..=last {
+    if counts[k] == 0 { continue }
+    let n = counts[k].to_f64()
+    let area = n * (dx * dy)
+    if !area.is_finite() {
+      return Err("area overflow")
+    }
+    out = out.push(Region {
+      id: k, pixels: counts[k], area, diameter: 2.0 * (area / math.pi()).sqrt(),
+      cx: xs[k] / n, cy: ys[k] / n, left: left[k], top: top[k],
+      width: right[k] - left[k] + 1, height: bottom[k] - top[k] + 1,
+      touches_border: left[k] == 0 || top[k] == 0 || right[k] == labels.width - 1 || bottom[k] == labels.height - 1,
+    })
+  }
+  Ok(out)
+}

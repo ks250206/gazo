@@ -1,0 +1,59 @@
+import std.image as im
+import std.nn
+import raster.{Mask}
+
+pub enum Step { Crop(Int, Int, Int, Int), Horizontal, Vertical, Clockwise }
+pub struct Pair { pub image: im.Image, pub mask: Mask }
+
+/// Apply exactly the same spatial operations to RGB pixels and ground truth.
+pub fn paired(image: im.Image, mask: Mask, steps: Array[Step]) -> Result[Pair, String] {
+  if image.width != mask.width || image.height != mask.height {
+    return Err("image and mask dimensions differ")
+  }
+  let mut pixels: Array[Int] = []
+  for flag in mask.data {
+    let v = if flag { 255 } else { 0 }
+    pixels = pixels.push(v).push(v).push(v)
+  }
+  let photo = compose(image, steps)?
+  let target = compose(im.rgb(mask.width, mask.height, pixels)?, steps)?
+  let bits = (0..<(target.width * target.height)).map(fn(i: Int) { target.pixels[3 * i] != 0 }).collect()
+  Ok(Pair { image: photo, mask: Mask.new(target.width, target.height, bits)? })
+}
+
+pub fn compose(image: im.Image, steps: Array[Step]) -> Result[im.Image, String] {
+  let mut out = image
+  for step in steps {
+    out = match step {
+      Crop(x, y, w, h) => im.crop(out, x, y, w, h)?,
+      Horizontal => im.flip_horizontal(out)?,
+      Vertical => im.flip_vertical(out)?,
+      Clockwise => im.rotate90(out)?,
+    }
+  }
+  Ok(out)
+}
+
+/// Return a batch of RGB images in NCHW order with per-channel standardization.
+pub fn normalize(images: Array[im.Image], mean: Array[F64], stddev: Array[F64]) -> Result[nn.Batch, String] {
+  if mean.len() != 3 || stddev.len() != 3 {
+    return Err("expected RGB statistics")
+  }
+  for i in 0..<3 {
+    if !mean[i].is_finite() || !stddev[i].is_finite() || stddev[i] <= 0.0 {
+      return Err("expected finite means and positive standard deviations")
+    }
+  }
+  let batch = im.nchw(images, false, 1048576)?
+  let size = batch.shape[2] * batch.shape[3]
+  let mut values: Array[F64] = []
+  for i in 0..<batch.values.len() {
+    let c = (i / size) % 3
+    let v = (batch.values[i] - mean[c]) / stddev[c]
+    if !v.is_finite() {
+      return Err("normalization overflow")
+    }
+    values = values.push(v)
+  }
+  nn.batch_with_limit(batch.shape, values, 1048576)
+}

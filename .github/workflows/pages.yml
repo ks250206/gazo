@@ -1,0 +1,52 @@
+name: Test and publish documentation
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Shiki 0.14.0
+        run: |
+          dist=shiki-0.14.0-x86_64-unknown-linux-gnu
+          curl --retry 3 -fsSL "https://github.com/ks250206/shiki-lang/releases/download/v0.14.0/$dist.zip" -o "$RUNNER_TEMP/shiki.zip"
+          echo "77e18a1d3379bf20c9775d8831e7809557f62cea09b3cf4b16b904e188937312  $RUNNER_TEMP/shiki.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/shiki.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$dist" >> "$GITHUB_PATH"
+      - run: shiki test
+      - name: Check particle measurements
+        working-directory: examples/particles
+        run: |
+          shiki run > "$RUNNER_TEMP/areas"
+          printf '1\n2\n1144\n1100\n' | diff - "$RUNNER_TEMP/areas"
+      - uses: actions/upload-pages-artifact@v3
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          path: docs
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - name: Publish Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

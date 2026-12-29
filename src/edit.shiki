@@ -1,0 +1,36 @@
+import std.image as im
+
+/// Preserve the aspect ratio, without enlarging the source.
+pub fn thumbnail(image: im.Image, width: Int, height: Int) -> Result[im.Image, String] {
+  if width <= 0 || height <= 0 || image.width <= 0 || image.height <= 0 {
+    return Err("expected positive dimensions")
+  }
+  let scale = (width.to_f64() / image.width.to_f64()).min(height.to_f64() / image.height.to_f64()).min(1.0)
+  let w = (scale * image.width.to_f64()).round().to_int().unwrap().max(1)
+  let h = (scale * image.height.to_f64()).round().to_int().unwrap().max(1)
+  if w == image.width && h == image.height {
+    return Ok(image)
+  }
+  im.resize(image, w, h)
+}
+
+/// Linear channel stretch. Constant channels are left unchanged.
+pub fn autocontrast(image: im.Image) -> Result[im.Image, String] {
+  let checked = im.rgb(image.width, image.height, image.pixels)?
+  let mut lo = [255, 255, 255]
+  let mut hi = [0, 0, 0]
+  for i in 0..<checked.pixels.len() {
+    let c = i % 3
+    lo[c] = lo[c].min(checked.pixels[i])
+    hi[c] = hi[c].max(checked.pixels[i])
+  }
+  let mut out: Array[Int] = []
+  for i in 0..<checked.pixels.len() {
+    let c = i % 3
+    let span = hi[c] - lo[c]
+    let v = checked.pixels[i]
+    out = out.push(if span == 0 { v } else { ((v - lo[c]) * 255 + span / 2) / span })
+  }
+  let result = im.rgb(image.width, image.height, out)?
+  Ok(im.Image { dpi_x: image.dpi_x, dpi_y: image.dpi_y, ..result })
+}

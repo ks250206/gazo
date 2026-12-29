@@ -1,0 +1,153 @@
+import raster.{Plane, Mask, Labels}
+import std.signal as sig
+
+pub fn threshold(p: Plane, level: F64) -> Result[Mask, String] {
+  if !level.is_finite() {
+    return Err("expected a finite threshold")
+  }
+  Mask.new(p.width, p.height, p.data.iter().map(fn(v: F64) { v > level }).collect())
+}
+
+pub fn otsu(p: Plane) -> Result[Mask, String] {
+  threshold(p, sig.otsu_threshold(p.data, 256)?)
+}
+
+pub fn label(mask: Mask, eight: Bool) -> Result[Labels, String] {
+  let cc = sig.connected_components2d(mask.data, mask.height, mask.width, eight)?
+  Labels.new(mask.width, mask.height, cc.labels)
+}
+
+/// Squared Euclidean distance to background, including an implicit zero frame.
+/// Scan columns first, then take the lower envelope of parabolas on each row.
+fn squared(mask: Mask) -> Array[Int] {
+  let w = mask.width
+  let h = mask.height
+  let mut d = Array.filled(mask.data.len(), 0)
+  for x in 0..<w {
+    let mut run = 0
+    for y in 0..<h {
+      let i = y * w + x
+      run = if mask.data[i] { run + 1 } else { 0 }
+      d[i] = run
+    }
+    run = 0
+    for j in 0..<h {
+      let i = (h - 1 - j) * w + x
+      run = if mask.data[i] { run + 1 } else { 0 }
+      let r = run.min(d[i])
+      d[i] = r * r
+    }
+  }
+  let mut sites = Array.filled(w, 0)
+  let mut cuts = Array.filled(w, 0.0)
+  let mut out = Array.filled(d.len(), 0)
+  for y in 0..<h {
+    let row = y * w
+    let mut k = 0
+    for q in 1..<w {
+      let mut cut = 0.0
+      while true {
+        let p = sites[k]
+        cut = 0.5 * ((q + p).to_f64() + (d[row + q] - d[row + p]).to_f64() / (q - p).to_f64())
+        if k == 0 || cut > cuts[k] { break }
+        k -= 1
+      }
+      k += 1
+      sites[k] = q
+      cuts[k] = cut
+    }
+    let mut j = 0
+    for x in 0..<w {
+      while j < k && cuts[j + 1] < x.to_f64() { j += 1 }
+      let dx = x - sites[j]
+      let edge = (x + 1).min(w - x)
+      out[row + x] = (dx * dx + d[row + sites[j]]).min(edge * edge)
+    }
+  }
+  out
+}
+
+pub fn distance(mask: Mask) -> Result[Plane, String] {
+  Plane.new(mask.width, mask.height, squared(mask).iter().map(fn(d: Int) { d.to_f64().sqrt() }).collect())
+}
+
+fn neighbors(i: Int, w: Int, n: Int) -> Array[Int] {
+  let mut ids: Array[Int] = []
+  if i % w > 0 { ids = ids.push(i - 1) }
+  if i % w + 1 < w { ids = ids.push(i + 1) }
+  if i >= w { ids = ids.push(i - w) }
+  if i + w < n { ids = ids.push(i + w) }
+  ids
+}
+
+/// A connected flat maximum supplies one seed region. Reject the entire plateau
+/// if any pixel touches a higher value.
+fn maxima(d: Array[Int], w: Int) -> Array[Int] {
+  let mut seen = Array.filled(d.len(), false)
+  let mut seeds = Array.filled(d.len(), 0)
+  let mut id = 0
+  for i in 0..<d.len() {
+    if seen[i] || d[i] == 0 { continue }
+    let mut queue = [i]
+    seen[i] = true
+    let mut head = 0
+    let mut peak = true
+    while head < queue.len() {
+      for j in neighbors(queue[head], w, d.len()) {
+        if d[j] > d[i] { peak = false }
+        if d[j] == d[i] && !seen[j] {
+          seen[j] = true
+          queue = queue.push(j)
+        }
+      }
+      head += 1
+    }
+    if peak {
+      id += 1
+      for j in queue { seeds[j] = id }
+    }
+  }
+  seeds
+}
+
+struct Entry { index: Int, level: Int, order: Int }
+
+/// Flood the inverted distance map, with FIFO tie breaking at a common level.
+pub fn watershed(mask: Mask, markers: Option[Labels]) -> Result[Labels, String] {
+  let d = squared(mask)
+  let n = d.len()
+  let mut ids = match markers {
+    Some(m) => {
+      if m.width != mask.width || m.height != mask.height {
+        return Err("marker size mismatch")
+      }
+      m.data
+    },
+    None => maxima(d, mask.width),
+  }
+  let mut seeds: Array[Entry] = []
+  for i in 0..<n {
+    if ids[i] < 0 || ids[i] > n || (ids[i] > 0 && d[i] == 0) {
+      return Err("invalid marker")
+    }
+    if ids[i] > 0 { seeds = seeds.push(Entry { index: i, level: d[i], order: i }) }
+  }
+  let mut heap = seeds.iter().to_max_heap_by_key(fn(e: Entry) { (e.level, -e.order) })
+  let mut order = n
+  while !heap.is_empty() {
+    let (e, rest) = heap.pop().unwrap()
+    heap = rest
+    for j in neighbors(e.index, mask.width, n) {
+      if d[j] == 0 || ids[j] != 0 { continue }
+      ids[j] = ids[e.index]
+      heap = heap.push(Entry { index: j, level: e.level.min(d[j]), order })
+      order += 1
+    }
+  }
+  for i in 0..<n {
+    if d[i] > 0 && ids[i] == 0 {
+      return Err("missing marker in foreground component")
+    }
+  }
+  Labels.new(mask.width, mask.height, ids)
+}

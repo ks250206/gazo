@@ -1,0 +1,33 @@
+import raster.{Mask}
+
+/// Sliding count along one axis. The exterior is background.
+fn pass(bits: Array[Bool], lines: Int, length: Int, step: Int, radius: Int, any_on: Bool) -> Array[Bool] {
+  let mut out = Array.filled(bits.len(), false)
+  for line in 0..<lines {
+    let base = if step == 1 && lines != 1 { line * length } else { line }
+    let mut count = 0
+    for j in 0..<radius.min(length) {
+      if bits[base + j * step] { count += 1 }
+    }
+    for j in 0..<length {
+      if j + radius < length && bits[base + (j + radius) * step] { count += 1 }
+      if j > radius && bits[base + (j - radius - 1) * step] { count -= 1 }
+      out[base + j * step] = if any_on { count > 0 } else { count == 2 * radius + 1 }
+    }
+  }
+  out
+}
+
+fn square(m: Mask, radius: Int, any_on: Bool) -> Result[Mask, String] {
+  if radius < 0 {
+    return Err("negative radius")
+  }
+  let r = radius.min(m.width.max(m.height))
+  let rows = pass(m.data, m.height, m.width, 1, r, any_on)
+  Mask.new(m.width, m.height, pass(rows, m.width, m.height, m.width, r, any_on))
+}
+
+pub fn dilate(m: Mask, radius: Int) -> Result[Mask, String] { square(m, radius, true) }
+pub fn erode(m: Mask, radius: Int) -> Result[Mask, String] { square(m, radius, false) }
+pub fn opening(m: Mask, radius: Int) -> Result[Mask, String] { dilate(erode(m, radius)?, radius) }
+pub fn closing(m: Mask, radius: Int) -> Result[Mask, String] { erode(dilate(m, radius)?, radius) }

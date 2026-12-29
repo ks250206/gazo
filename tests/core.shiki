@@ -1,0 +1,144 @@
+import gazo.edit as edit
+import gazo.measure as measure
+import gazo.morphology as morph
+import gazo.segmentation as s
+import gazo.filter as f
+import gazo.transforms as t
+import std.tiff as tif
+import gazo as g
+
+@test fn roundtrip() -> Result[Unit, String] {
+  let image = g.rgb(2, 1, [0, 0, 0, 255, 255, 255])?
+  let field = g.decode_gray(g.png(image)?)?
+  assert field.data == [0.0, 1.0]
+  assert g.preview(field, 0.0, 1.0)? == image
+  assert g.Plane.new(1, 2, [0.0]).is_err()
+  Ok(())
+}
+
+@test fn sixteen_bit() -> Result[Unit, String] {
+  let page = tif.image(2, 1, 1, 16, tif.SampleFormat.Unsigned, [32767.0, 32768.0])?
+  let field = g.decode_gray(tif.encode([page], tif.Compression.Uncompressed, tif.ByteOrder.LittleEndian)?)?
+  assert field.data[0] < 0.5 && field.data[1] > 0.5
+  Ok(())
+}
+
+@test fn filters() -> Result[Unit, String] {
+  let p = g.Plane.new(3, 3, [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0])?
+  assert f.sobel(p)?.data[4] == 4.0
+  assert f.median(p, 3)?.data[4] == 0.0
+  assert f.gaussian(p, 1.0)?.data[4] > 0.0
+  assert f.median(p, 2).is_err()
+  Ok(())
+}
+
+@test fn training() -> Result[Unit, String] {
+  let image = g.rgb(2, 1, [255, 0, 0, 0, 255, 0])?
+  let mask = g.Mask.new(2, 1, [true, false])?
+  let pair = t.paired(image, mask, [t.Horizontal, t.Clockwise])?
+  assert pair.mask.width == 1 && pair.mask.data == [false, true]
+  assert pair.image.pixels == [0, 255, 0, 255, 0, 0]
+  let batch = t.normalize([image, image], [0.5, 0.0, 0.0], [0.5, 1.0, 1.0])?
+  assert batch.shape == [2, 3, 1, 2]
+  assert batch.values == [1.0, -1.0, 0.0, 1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 1.0, 0.0, 0.0]
+  assert t.normalize([image], [0.0, 0.0, 0.0], [1.0, 0.0, 1.0]).is_err()
+  Ok(())
+}
+
+@test fn touching() -> Result[Unit, String] {
+  let m = g.Mask.new(7, 3, [
+    true,true,true,false,true,true,true,
+    true,true,true,true,true,true,true,
+    true,true,true,false,true,true,true])?
+  let labels = s.watershed(m, None)?
+  assert labels.data[8] == 1 && labels.data[12] == 2 && labels.data[3] == 0
+  assert s.distance(m)?.data[8] == 2.0
+  assert s.label(m, false)?.data[12] == 1
+  Ok(())
+}
+
+@test fn calibration() -> Result[Unit, String] {
+  let labels = g.Labels.new(3, 2, [0, 3, 3, 0, 0, 0])?
+  let r = measure.regions(labels, 2.0, 3.0)?
+  assert r.len() == 1 && r[0].area == 12.0 && r[0].id == 3
+  assert r[0].cx == 1.5 && r[0].cy == 0.0 && r[0].width == 2
+  assert r[0].touches_border && measure.regions(labels, 0.0, 1.0).is_err()
+  assert measure.regions(g.Labels.new(1, 1, [0])?, 1.0, 1.0)?.is_empty()
+  Ok(())
+}
+
+@test fn cleanup() -> Result[Unit, String] {
+  let p = g.Plane.new(3, 3, [0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0])?
+  let point = s.otsu(p)?
+  let full = morph.dilate(point, 1)?
+  assert full.data == Array.filled(9, true)
+  assert morph.erode(full, 1)? == point
+  assert morph.opening(point, 1)?.data == Array.filled(9, false)
+  assert morph.closing(point, 1)? == point
+  assert morph.dilate(point, -1).is_err()
+  Ok(())
+}
+
+@test fn distance_reference() -> Result[Unit, String] {
+  // All 64 masks on a non-square grid, against brute-force distances.
+  for code in 0..<64 {
+    let mut bits: Array[Bool] = []
+    let mut value = code
+    for i in 0..<6 {
+      bits = bits.push(value % 2 == 1)
+      value = value / 2
+    }
+    let mask = g.Mask.new(3, 2, bits)?
+    let d = s.distance(mask)?
+    let ids = s.watershed(mask, None)?
+    for i in 0..<6 {
+      let x = i % 3
+      let y = i / 3
+      let mut best = (x + 1).min(3 - x).min(y + 1).min(2 - y).to_f64()
+      for j in 0..<6 {
+        if !bits[j] { best = best.min((x - j % 3).to_f64().hypot((y - j / 3).to_f64())) }
+      }
+      assert d.data[i] == best
+      assert (ids.data[i] != 0) == bits[i]
+    }
+  }
+  Ok(())
+}
+
+@test fn marked() -> Result[Unit, String] {
+  let strip = g.Mask.new(5, 1, Array.filled(5, true))?
+  let seeds = g.Labels.new(5, 1, [1,0,0,0,2])?
+  assert s.watershed(strip, None)?.data == [1,1,1,1,1]
+  assert s.watershed(strip, Some(seeds))?.data == [1,1,1,2,2]
+  let gap = g.Mask.new(5, 1, [true,false,true,false,true])?
+  assert s.watershed(gap, Some(seeds)).is_err()
+  assert s.watershed(gap, Some(g.Labels.new(5, 1, [1,2,3,4,5])?)).is_err()
+  let diagonal = g.Mask.new(2, 2, [true,false,false,true])?
+  assert s.label(diagonal, false)?.data[3] == 2
+  assert s.label(diagonal, true)?.data[3] == 1
+  Ok(())
+}
+
+@test fn edits() -> Result[Unit, String] {
+  let photo = g.rgb(2, 1, [10, 80, 9, 30, 40, 9])?
+  assert edit.thumbnail(photo, 10, 10)? == photo
+  assert edit.thumbnail(photo, 1, 2)?.width == 1
+  assert edit.autocontrast(photo)?.pixels == [0, 255, 9, 255, 0, 9]
+  Ok(())
+}
+
+@test fn interior_distance() -> Result[Unit, String] {
+  for hole in 0..<35 {
+    let mut bits = Array.filled(35, true)
+    bits[hole] = false
+    let d = s.distance(g.Mask.new(7, 5, bits)?)?
+    for i in 0..<35 {
+      let x = i % 7
+      let y = i / 7
+      let edge = (x + 1).min(7 - x).min(y + 1).min(5 - y)
+      let direct = (x - hole % 7).to_f64().hypot((y - hole / 7).to_f64())
+      assert (d.data[i] - direct.min(edge.to_f64())).abs() < 1e-12
+    }
+  }
+  Ok(())
+}

@@ -1,0 +1,29 @@
+import raster.{Plane}
+import std.signal as sig
+
+pub fn gaussian(p: Plane, sigma: F64) -> Result[Plane, String] {
+  Plane.new(p.width, p.height, sig.gaussian_filter2d(p.data, p.height, p.width, sigma, sigma, 4.0)?)
+}
+pub fn median(p: Plane, size: Int) -> Result[Plane, String] {
+  Plane.new(p.width, p.height, sig.median_filter2d(p.data, p.height, p.width, size, size)?)
+}
+
+/// Sobel gradient magnitude with edge replication.
+pub fn sobel(p: Plane) -> Result[Plane, String] {
+  let mut out: Array[F64] = []
+  let w = p.width
+  let a = p.data
+  for y in 0..<p.height {
+    let top = (y - 1).max(0) * w
+    let mid = y * w
+    let bottom = (y + 1).min(p.height - 1) * w
+    for x in 0..<w {
+      let l = (x - 1).max(0)
+      let r = (x + 1).min(w - 1)
+      let gx = a[top + r] - a[top + l] + 2.0 * (a[mid + r] - a[mid + l]) + a[bottom + r] - a[bottom + l]
+      let gy = a[bottom + l] - a[top + l] + 2.0 * (a[bottom + x] - a[top + x]) + a[bottom + r] - a[top + r]
+      out = out.push(gx.hypot(gy))
+    }
+  }
+  Plane.new(w, p.height, out)
+}

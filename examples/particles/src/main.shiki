@@ -1,0 +1,28 @@
+import gazo as g
+import gazo.segmentation as seg
+import gazo.measure as measure
+
+// Two overlapping discs on a dim background, generated without file access.
+fn sample() -> Result[g.Plane, String] {
+  let mut data: Array[F64] = []
+  for y in 0..<25 {
+    for x in 0..<43 {
+      let dx = (x - 13).abs().min((x - 29).abs())
+      let dy = y - 12
+      let r = (dx * dx + dy * dy).to_f64().sqrt()
+      data = data.push((10.0 - r).max(0.0).min(1.0))
+    }
+  }
+  g.Plane.new(43, 25, data)
+}
+
+fn main() effects { Console } {
+  let field = sample().unwrap()
+  let mask = seg.otsu(field).unwrap()
+  let connected = seg.label(mask, false).unwrap()
+  let split = seg.watershed(mask, None).unwrap()
+  let regions = measure.regions(split, 2.0, 2.0).unwrap()
+  println(measure.regions(connected, 2.0, 2.0).unwrap().len())
+  println(regions.len())
+  for region in regions { println(region.area) }
+}
