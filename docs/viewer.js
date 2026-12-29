@@ -62,3 +62,55 @@ function render() {
 }
 search.addEventListener('input', render)
 render()
+
+// The two frames and all correspondences come from the Shiki example.
+// The controls only select which pairs to draw.
+function matchingDemo() {
+  const root = document.querySelector('#matching')
+  const canvas = root.querySelector('canvas')
+  const ctx = canvas.getContext('2d')
+  const controls = root.querySelectorAll('button')
+  const {pairs, inliers, model} = gallery
+  const frames = gallery.frames.map(s => Uint8Array.from(atob(s), c => c.charCodeAt(0)))
+  const captions = [
+    '左が元画像、右が移動後の画像',
+    '対応候補 ' + pairs.length + ' 組　/　緑は一致、オレンジは外れ値',
+    inliers.length + ' 組が一致　/　右に ' + model[2] + ' px、下に ' + model[3] + ' px',
+    '全体の移動から外れた ' + (pairs.length - inliers.length) + ' 組'
+  ]
+  function show(stage) {
+    ctx.clearRect(0,0,canvas.width,canvas.height)
+    frames.forEach((pixels, i) => {
+      const offset = i * 704
+      ctx.fillStyle = '#101625'
+      ctx.fillRect(offset, 0, 640, 512)
+      pixels.forEach((v,j) => {
+        if (v < 30) return
+        ctx.fillStyle = 'rgb(' + [48+v*0.3,67+v*0.38,98+v*0.54].join(',') + ')'
+        ctx.fillRect(offset+(j%80)*8, Math.floor(j/80)*8, 8, 8)
+      })
+    })
+    pairs.forEach(([x,y,u,v],i) => {
+      const good = inliers.includes(i)
+      if (!stage || (stage===2 && !good) || (stage===3 && good)) return
+      const points = [[8*x+4,8*y+4],[8*u+708,8*v+4]]
+      ctx.strokeStyle = ctx.fillStyle = good ? '#bff568' : '#ff9569'
+      ctx.setLineDash(good ? [] : [11,9])
+      ctx.lineWidth = 3
+      ctx.beginPath()
+      ctx.moveTo(...points[0])
+      ctx.lineTo(...points[1])
+      ctx.stroke()
+      for (const point of points) {
+        ctx.beginPath()
+        ctx.arc(...point, 8, 0, Math.PI*2)
+        ctx.fill()
+      }
+    })
+    controls.forEach((b,i) => b.setAttribute('aria-pressed',i===stage))
+    root.querySelector('figcaption').textContent=captions[stage]
+  }
+  controls.forEach((b,i) => b.addEventListener('click',()=>show(i)))
+  show(2)
+}
+matchingDemo()

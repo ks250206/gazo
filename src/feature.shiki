@@ -1,0 +1,126 @@
+import raster.{Plane}
+import filter as f
+
+/// Original image coordinates in pixels. Angles are clockwise radians.
+pub struct Keypoint {
+  pub x: Int, pub y: Int, pub scale: F64, pub angle: F64, pub score: F64,
+}
+pub enum Corner { Harris(F64), ShiTomasi }
+
+/// Structure tensor from centered differences and a (2r+1)-square box.
+pub fn response(p: Plane, method: Corner, r: Int) -> Result[Plane, String] {
+  if r < 1 || r > 4096 {
+    return Err("invalid tensor radius")
+  }
+  if let Harris(k) = method { if !(k > 0.0 && k < 0.25) {
+    return Err("invalid Harris k")
+  }
+  }
+  let mut a: Array[F64] = []
+  let mut b: Array[F64] = []
+  let mut c: Array[F64] = []
+  let w = p.width
+  let d = p.data
+  for i in 0..<d.len() {
+    let x = i % w
+    let gx = (d[if x + 1 < w { i + 1 } else { i }] - d[if x > 0 { i - 1 } else { i }]) * 0.5
+    let gy = (d[(i + w).min((p.height - 1) * w + x)] - d[(i - w).max(x)]) * 0.5
+    a = a.push(gx * gx)
+    b = b.push(gx * gy)
+    c = c.push(gy * gy)
+  }
+  let xx = f.box_blur(Plane.new(w, p.height, a)?, r)?
+  let xy = f.box_blur(Plane.new(w, p.height, b)?, r)?
+  let yy = f.box_blur(Plane.new(w, p.height, c)?, r)?
+  let mut values: Array[F64] = []
+  for i in 0..<d.len() {
+    let u = xx.data[i]
+    let v = xy.data[i]
+    let z = yy.data[i]
+    let score = match method {
+      Harris(k) => u * z - v * v - k * (u + z) * (u + z),
+      ShiTomasi => 0.5 * (u + z - (u - z).hypot(2.0 * v)),
+    }
+    values = values.push(score)
+  }
+  Plane.new(w, p.height, values)
+}
+
+fn peaks(p: Plane, threshold: F64, gap: Int, limit: Int) -> Result[Array[Keypoint], String] {
+  if gap < 1 || limit < 1 {
+    return Err("expected positive spacing and limit")
+  }
+  let mut ids: Array[Int] = []
+  for i in 0..<p.data.len() {
+    let x = i % p.width
+    let y = i / p.width
+    let v = p.data[i]
+    if v <= 0.0 || v < threshold || x == 0 || y == 0 || x + 1 == p.width || y + 1 == p.height { continue }
+    let mut keep = true
+    for dy in -1..=1 {
+      for dx in -1..=1 {
+        let j = i + dy * p.width + dx
+        if p.data[j] > v || (j < i && p.data[j] == v) { keep = false }
+      }
+    }
+    if keep { ids = ids.push(i) }
+  }
+  let mut out: Array[Keypoint] = []
+  for i in ids.sort_by_key(fn(j: Int) { (-p.data[j], j) }) {
+    let x = i % p.width
+    let y = i / p.width
+    let mut keep = true
+    if gap > 1 {
+      for q in out {
+        if (q.x - x).to_f64().hypot((q.y - y).to_f64()) < gap.to_f64() { keep = false
+          break
+        }
+      }
+    }
+    if keep { out = out.push(Keypoint { x, y, score: p.data[i], scale: 1.0, angle: 0.0 }) }
+    if out.len() == limit { break }
+  }
+  Ok(out)
+}
+
+/// Relative quality threshold, followed by greedy spacing in pixel units.
+pub fn corners(p: Plane, method: Corner, r: Int, quality: F64, gap: Int, limit: Int) -> Result[Array[Keypoint], String] {
+  if !(quality > 0.0 && quality <= 1.0) {
+    return Err("expected quality in (0,1]")
+  }
+  let scores = response(p, method, r)?
+  let mut top = 0.0
+  for v in scores.data { top = top.max(v) }
+  peaks(scores, top * quality, gap, limit)
+}
+
+/// FAST-9, radius 3. Score is the strongest sustainable contrast.
+pub fn fast(p: Plane, threshold: F64, limit: Int) -> Result[Array[Keypoint], String] {
+  if !(threshold > 0.0 && threshold.is_finite()) {
+    return Err("invalid FAST threshold")
+  }
+  let w = p.width
+  let offsets = [-3 * w, 1 - 3 * w, 2 - 2 * w, 3 - w, 3, 3 + w, 2 + 2 * w, 1 + 3 * w, 3 * w, 3 * w - 1, 2 * w - 2, w - 3, -3, -3 - w, -2 - 2 * w, -1 - 3 * w]
+  let mut scores = Array.filled(p.data.len(), 0.0)
+  for y in 3..<(p.height - 3) {
+    for x in 3..<(w - 3) {
+      let i = y * w + x
+      let center = p.data[i]
+      if (p.data[i - 3 * w] - center).abs() < threshold && (p.data[i + 3 * w] - center).abs() < threshold { continue }
+      if (p.data[i - 3] - center).abs() < threshold && (p.data[i + 3] - center).abs() < threshold { continue }
+      let mut best = 0.0
+      for start in 0..<16 {
+        let delta = p.data[i + offsets[start]] - center
+        let sign = if delta > 0.0 { 1.0 } else { -1.0 }
+        let mut low = delta.abs()
+        for k in 1..<9 {
+          if low < threshold || low <= best { break }
+          low = low.min(sign * (p.data[i + offsets[(start + k) % 16]] - center))
+        }
+        if low >= threshold { best = best.max(low) }
+      }
+      scores[i] = best
+    }
+  }
+  peaks(Plane.new(w, p.height, scores)?, threshold, 1, limit)
+}

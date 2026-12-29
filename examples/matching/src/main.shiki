@@ -1,0 +1,50 @@
+import gazo as g
+import gazo.descriptor as desc
+import gazo.matching as m
+
+fn scene() -> Result[g.Plane, String] {
+  let mut values: Array[F64] = []
+  for y in 0..<64 {
+    for x in 0..<80 {
+      let ring = (x - 22).to_f64().hypot((y - 19).to_f64())
+      let plus = (x - 53).abs() <= 9 && (y - 20).abs() <= 9 && ((x - 53).abs() <= 3 || (y - 20).abs() <= 3)
+      let bar = y >= 36 && y <= 46 && x >= 17 && x <= 17 + (y - 36) * 2
+      let box = x >= 46 && x < 61 && y >= 34 && y <= 46 && (y <= 37 || x < 50 || y >= 43)
+      let base = if ring >= 4.0 && ring <= 9.0 { 0.9 } else if plus { 0.8 } else if bar { 1.0 } else if box { 0.7 } else { 0.03 }
+      values = values.push(base)
+    }
+  }
+  g.Plane.new(80, 64, values)
+}
+
+// Move the whole scene, except for the ring which moves independently.
+fn shift(p: g.Plane) -> Result[g.Plane, String] {
+  let mut values = Array.filled(p.data.len(), 0.03)
+  for y in 0..<p.height {
+    for x in 0..<p.width {
+      let v = p.data[y * p.width + x]
+      if v < 0.1 { continue }
+      let dx = if x < 35 && y < 31 { -3 } else { 6 }
+      values[(y + 4) * p.width + x + dx] = v
+    }
+  }
+  g.Plane.new(p.width, p.height, values)
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let a = scene()?
+  let b = shift(a)?
+  let left = desc.orb(a, 0.15, 1, 60)?
+  let right = desc.orb(b, 0.15, 1, 60)?
+  let matches = m.nearest(left, right, 0.85, true)?
+  let pairs = m.pairs(left, right, matches)?
+  let c = m.ransac(pairs, 1.0, 200, 42)?
+  assert c.inliers.len() >= 6 && c.inliers.len() < pairs.len()
+  assert (c.model.tx - 6.0).abs() < 1e-6 && (c.model.ty - 4.0).abs() < 1e-6
+  println(a.data)
+  println(b.data)
+  println([c.model.a, c.model.b, c.model.tx, c.model.ty, c.rms])
+  println(c.inliers)
+  for q in pairs { println([q.x, q.y, q.u, q.v]) }
+  Ok(())
+}

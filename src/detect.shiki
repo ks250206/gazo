@@ -1,0 +1,181 @@
+import raster.{Plane, Mask}
+import filter as f
+import std.math
+
+/// x cos(theta) + y sin(theta) = rho with theta in [0,pi).
+pub struct Line { pub theta: F64, pub rho: Int, pub votes: Int }
+pub struct Circle { pub x: Int, pub y: Int, pub radius: Int, pub votes: Int, pub support: F64 }
+
+pub fn hough_lines(mask: Mask, bins: Int, min_votes: Int, limit: Int) -> Result[Array[Line], String] {
+  if bins < 2 || bins > 4096 || min_votes < 1 || limit < 1 {
+    return Err("invalid Hough settings")
+  }
+  let r = (mask.width - 1).to_f64().hypot((mask.height - 1).to_f64()).round().to_int().unwrap()
+  let stride = 2 * r + 1
+  if stride > 16777216 / bins {
+    return Err("accumulator too large")
+  }
+  let mut votes = Array.filled(stride * bins, 0)
+  let step = math.pi() / bins.to_f64()
+  for b in 0..<bins {
+    let c = (step * b.to_f64()).cos()
+    let s = (step * b.to_f64()).sin()
+    for i in 0..<mask.data.len() {
+      if !mask.data[i] { continue }
+      let rho = (c * (i % mask.width).to_f64() + s * (i / mask.width).to_f64()).round().to_int().unwrap()
+      let k = b * stride + rho + r
+      votes[k] = votes[k] + 1
+    }
+  }
+  let mut peaks: Array[Int] = []
+  for i in 0..<votes.len() {
+    if votes[i] < min_votes { continue }
+    let mut keep = true
+    for db in -1..=1 {
+      let b = i / stride + db
+      let flip = b < 0 || b >= bins
+      let center = if flip { stride - 1 - i % stride } else { i % stride }
+      for j in (center - 1).max(0)..=(center + 1).min(stride - 1) {
+        let k = ((b + bins) % bins) * stride + j
+        if votes[k] > votes[i] || (votes[k] == votes[i] && k < i) { keep = false }
+      }
+    }
+    if keep { peaks = peaks.push(i) }
+  }
+  let mut out: Array[Line] = []
+  for i in peaks.sort_by_key(fn(k: Int) { (-votes[k], k) }) {
+    out = out.push(Line { theta: (i / stride).to_f64() * step, rho: i % stride - r, votes: votes[i] })
+    if out.len() == limit { break }
+  }
+  Ok(out)
+}
+
+// One vote per distinct raster point of the circumference.
+fn ring(r: Int) -> Array[(Int, Int)] {
+  let mut offsets: Array[(Int, Int)] = []
+  for x in 0..=r {
+    let y = (r * r - x * x).to_f64().sqrt().round().to_int().unwrap()
+    if y < x { break }
+    for sign in [-1, 1] {
+      offsets = offsets.push((x, sign * y))
+      if x == y { offsets = offsets.push((-x, sign * y)) } else { offsets = offsets.push((sign * y, -x)) }
+      if x > 0 && x != y { offsets = offsets.push((-x, sign * y)).push((sign * y, x)) }
+    }
+  }
+  offsets
+}
+/// Support is measured against a full circle, even near image borders.
+pub fn hough_circles(mask: Mask, min_radius: Int, max_radius: Int, support: F64, limit: Int) -> Result[Array[Circle], String] {
+  if min_radius < 1 || max_radius < min_radius || max_radius > mask.height.max(mask.width) || !(support > 0.0 && support <= 1.0) || limit < 1 {
+    return Err("invalid circle settings")
+  }
+  let mut edges: Array[Int] = []
+  for i in 0..<mask.data.len() { if mask.data[i] { edges = edges.push(i) } }
+  let mut candidates: Array[Circle] = []
+  for radius in min_radius..=max_radius {
+    let offsets = ring(radius)
+    let mut votes = Array.filled(mask.data.len(), 0)
+    for i in edges {
+      for d in offsets {
+        let x = i % mask.width + d.0
+        let y = i / mask.width + d.1
+        if x >= 0 && x < mask.width && y >= 0 && y < mask.height {
+          let k = y * mask.width + x
+          votes[k] = votes[k] + 1
+        }
+      }
+    }
+    for i in 0..<votes.len() {
+      let fraction = votes[i].to_f64() / offsets.len().to_f64()
+      if fraction >= support {
+        candidates = candidates.push(Circle { x: i % mask.width, y: i / mask.width, radius, votes: votes[i], support: fraction })
+      }
+    }
+  }
+  let mut out: Array[Circle] = []
+  for q in candidates.sort_by_key(fn(item: Circle) { (-item.support, -item.votes, item.radius, item.y, item.x) }) {
+    let mut keep = true
+    for p in out {
+      if (q.radius - p.radius).abs() <= 1 && (q.x - p.x).abs() <= 1 && (q.y - p.y).abs() <= 1 { keep = false
+        break
+      }
+    }
+    if keep { out = out.push(q) }
+    if out.len() == limit { break }
+  }
+  Ok(out)
+}
+
+pub enum Method { LoG, DoG, DoH }
+pub struct Blob { pub x: Int, pub y: Int, pub sigma: F64, pub score: F64, pub bright: Bool }
+
+fn response(p: Plane, method: Method, sigma: F64) -> Result[Plane, String] {
+  let smooth = f.gaussian(p, sigma)?
+  let w = p.width
+  let a = smooth.data
+  let mut values = Array.filled(a.len(), 0.0)
+  if method == DoG {
+    let large = f.gaussian(p, sigma * 1.25)?
+    for i in 0..<a.len() { values[i] = (a[i] - large.data[i]) * 4.0 }
+  } else {
+    for y in 1..<(p.height - 1) {
+      for x in 1..<(w - 1) {
+        let i = y * w + x
+        let xx = a[i + 1] - 2.0 * a[i] + a[i - 1]
+        let yy = a[i + w] - 2.0 * a[i] + a[i - w]
+        let signed = -(xx + yy) * sigma * sigma
+        if method == LoG { values[i] = signed } else {
+          let xy = (a[i + w + 1] - a[i - w + 1] - a[i + w - 1] + a[i - w - 1]) * 0.25
+          let det = (xx * yy - xy * xy).max(0.0)
+          values[i] = (if signed > 0.0 { 1.0 } else { -1.0 }) * det * sigma * sigma * sigma * sigma
+        }
+      }
+    }
+  }
+  Plane.new(w, p.height, values)
+}
+
+/// Local maxima in (x,y,scale) at the requested strictly increasing scales.
+/// Bright and dark extrema are compared separately.
+pub fn blobs(p: Plane, method: Method, scales: Array[F64], threshold: F64, limit: Int) -> Result[Array[Blob], String] {
+  if scales.is_empty() || limit < 1 || !(threshold > 0.0 && threshold.is_finite()) {
+    return Err("invalid blob settings")
+  }
+  let mut stack: Array[Plane] = []
+  let mut previous = 0.0
+  for sigma in scales {
+    if !(sigma > previous && sigma.is_finite()) {
+      return Err("expected increasing positive scales")
+    }
+    stack = stack.push(response(p, method, sigma)?)
+    previous = sigma
+  }
+  let mut candidates: Array[Blob] = []
+  for k in 0..<stack.len() {
+    for y in 1..<(p.height - 1) {
+      for x in 1..<(p.width - 1) {
+        let i = y * p.width + x
+        let value = stack[k].data[i]
+        if value.abs() < threshold { continue }
+        let mut keep = true
+        for j in (k - 1).max(0)..=(k + 1).min(stack.len() - 1) {
+          for v in -1..=1 {
+            for u in -1..=1 {
+              let pos = i + v * p.width + u
+              let other = stack[j].data[pos]
+              if (other > 0.0) != (value > 0.0) { continue }
+              if other.abs() > value.abs() || (other == value && (j < k || (j == k && pos < i))) { keep = false }
+            }
+          }
+        }
+        if keep { candidates = candidates.push(Blob { x, y, sigma: scales[k], score: value.abs(), bright: value > 0.0 }) }
+      }
+    }
+  }
+  let mut out: Array[Blob] = []
+  for q in candidates.sort_by_key(fn(item: Blob) { (-item.score, item.sigma, item.y, item.x) }) {
+    out = out.push(q)
+    if out.len() == limit { break }
+  }
+  Ok(out)
+}

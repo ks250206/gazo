@@ -1,0 +1,217 @@
+import descriptor as d
+import raster.{Plane}
+
+pub struct Match { pub query: Int, pub train: Int, pub distance: F64 }
+pub struct Pair { pub x: F64, pub y: F64, pub u: F64, pub v: F64 }
+/// u = a*x - b*y + tx, v = b*x + a*y + ty.
+pub struct Similarity { pub a: F64, pub b: F64, pub tx: F64, pub ty: F64 }
+pub struct Consensus { pub model: Similarity, pub inliers: Array[Int], pub rms: F64 }
+pub struct Hit { pub x: Int, pub y: Int, pub score: F64 }
+
+fn valid(item: d.Descriptor, kind: d.Kind) -> Bool {
+  if item.kind != kind || item.values.len() != (if kind == d.Sift { 128 } else { 256 }) {
+    return false
+  }
+  for v in item.values { if !v.is_finite() || (kind != d.Sift && v != 0.0 && v != 1.0) {
+    return false
+  }
+  }
+  true
+}
+fn distance(x: d.Descriptor, y: d.Descriptor) -> F64 {
+  let mut sum = 0.0
+  for i in 0..<x.values.len() {
+    let diff = x.values[i] - y.values[i]
+    sum += diff * diff
+  }
+  if x.kind == d.Sift { sum.sqrt() } else { sum }
+}
+
+/// Hamming for binary descriptors and Euclidean for SIFT. Set ratio to 1 to
+/// disable the second-nearest test. Mutual matching breaks ties by input order.
+pub fn nearest(query: Array[d.Descriptor], train: Array[d.Descriptor], ratio: F64, mutual: Bool) -> Result[Array[Match], String] {
+  if !(ratio > 0.0 && ratio <= 1.0) {
+    return Err("expected ratio in (0,1]")
+  }
+  if query.is_empty() || train.is_empty() {
+    return Ok([])
+  }
+  let kind = query[0].kind
+  for set in [query, train] {
+    for item in set { if !valid(item, kind) {
+      return Err("incompatible or invalid descriptors")
+    }
+    }
+  }
+  let mut backward = Array.filled(train.len(), -1)
+  let mut costs = Array.filled(train.len(), -1.0)
+  let mut candidates: Array[Match] = []
+  for i in 0..<query.len() {
+    let mut id = 0
+    let mut best = -1.0
+    let mut second = -1.0
+    for j in 0..<train.len() {
+      let score = distance(query[i], train[j])
+      if !score.is_finite() {
+        return Err("descriptor distance overflow")
+      }
+      if costs[j] < 0.0 || score < costs[j] {
+        costs[j] = score
+        backward[j] = i
+      }
+      if best < 0.0 || score < best {
+        second = best
+        best = score
+        id = j
+      } else if second < 0.0 || score < second { second = score }
+    }
+    if ratio == 1.0 || (second > 0.0 && best < ratio * second) {
+      candidates = candidates.push(Match { query: i, train: id, distance: best })
+    }
+  }
+  let mut out: Array[Match] = []
+  for m in candidates {
+    if !mutual || backward[m.train] == m.query { out = out.push(m) }
+  }
+  Ok(out)
+}
+
+pub fn pairs(query: Array[d.Descriptor], train: Array[d.Descriptor], matches: Array[Match]) -> Result[Array[Pair], String] {
+  let mut out: Array[Pair] = []
+  for m in matches {
+    if m.query < 0 || m.query >= query.len() || m.train < 0 || m.train >= train.len() {
+      return Err("invalid index")
+    }
+    let p = query[m.query].point
+    let q = train[m.train].point
+    out = out.push(Pair { x: p.x.to_f64(), y: p.y.to_f64(), u: q.x.to_f64(), v: q.y.to_f64() })
+  }
+  Ok(out)
+}
+
+fn fit(data: Array[Pair], ids: Array[Int]) -> Option[Similarity] {
+  let mut x = 0.0
+  let mut y = 0.0
+  let mut u = 0.0
+  let mut v = 0.0
+  for i in ids {
+    x += data[i].x
+    y += data[i].y
+    u += data[i].u
+    v += data[i].v
+  }
+  let n = ids.len().to_f64()
+  x = x / n
+  y = y / n
+  u = u / n
+  v = v / n
+  let mut dot = 0.0
+  let mut cross = 0.0
+  let mut norm = 0.0
+  for i in ids {
+    let dx = data[i].x - x
+    let dy = data[i].y - y
+    let du = data[i].u - u
+    let dv = data[i].v - v
+    norm += dx * dx + dy * dy
+    dot += dx * du + dy * dv
+    cross += dx * dv - dy * du
+  }
+  if norm == 0.0 || (dot == 0.0 && cross == 0.0) {
+    return None
+  }
+  let a = dot / norm
+  let b = cross / norm
+  Some(Similarity { a, b, tx: u - a * x + b * y, ty: v - b * x - a * y })
+}
+
+fn evaluate(data: Array[Pair], model: Similarity, tolerance: F64) -> Consensus {
+  let mut inliers: Array[Int] = []
+  let mut error = 0.0
+  for i in 0..<data.len() {
+    let p = data[i]
+    let dx = model.a * p.x - model.b * p.y + model.tx - p.u
+    let dy = model.b * p.x + model.a * p.y + model.ty - p.v
+    let e = dx.hypot(dy)
+    if e <= tolerance { inliers = inliers.push(i)
+      error += e * e
+    }
+  }
+  Consensus { model, inliers, rms: (error / inliers.len().max(1).to_f64()).sqrt() }
+}
+fn better(a: Consensus, b: Consensus) -> Bool {
+  a.inliers.len() > b.inliers.len() || (a.inliers.len() == b.inliers.len() && a.rms < b.rms)
+}
+
+/// Seeded two-point sampling followed by a least squares refit.
+pub fn ransac(data: Array[Pair], tolerance: F64, trials: Int, seed: Int) -> Result[Consensus, String] {
+  let n = data.len()
+  if n < 2 || trials < 1 || !(tolerance > 0.0 && tolerance.is_finite()) {
+    return Err("expected pairs, positive threshold and trials")
+  }
+  for p in data {
+    for x in [p.x, p.y, p.u, p.v] { if !x.is_finite() {
+      return Err("nonfinite coordinate")
+    }
+    }
+  }
+  let mut state = (seed % 2147483646 + 2147483646) % 2147483646 + 1
+  let mut best = Consensus { model: Similarity { a: 1.0, b: 0.0, tx: 0.0, ty: 0.0 }, inliers: [], rms: 0.0 }
+  for iter in 0..<trials {
+    state = (state * 48271) % 2147483647
+    let i = state % n
+    state = (state * 48271) % 2147483647
+    let j = (i + 1 + state % (n - 1)) % n
+    if let Some(model) = fit(data, [i, j]) {
+      let c = evaluate(data, model, tolerance)
+      if better(c, best) { best = c }
+      if best.inliers.len() == n { break }
+    }
+  }
+  if best.inliers.len() < 2 {
+    return Err("no nondegenerate consensus")
+  }
+  if let Some(model) = fit(data, best.inliers) {
+    let refined = evaluate(data, model, tolerance)
+    if better(refined, best) { best = refined }
+  }
+  Ok(best)
+}
+
+/// Zero-mean normalized cross correlation. Ignore flat windows.
+pub fn template(p: Plane, patch: Plane) -> Result[Hit, String] {
+  if patch.width > p.width || patch.height > p.height {
+    return Err("template larger than image")
+  }
+  let n = patch.data.len().to_f64()
+  let mut mean = 0.0
+  for v in patch.data { mean += (v - patch.data[0]) / n }
+  mean += patch.data[0]
+  let mut norm = 0.0
+  for v in patch.data { norm += (v - mean) * (v - mean) }
+  if norm == 0.0 {
+    return Err("constant template")
+  }
+  let mut best = Hit { x: 0, y: 0, score: -2.0 }
+  for y in 0..=(p.height - patch.height) {
+    for x in 0..=(p.width - patch.width) {
+      let mut avg = 0.0
+      let mut sum = 0.0
+      let mut dot = 0.0
+      for i in 0..<patch.data.len() {
+        let v = p.data[(y + i / patch.width) * p.width + x + i % patch.width]
+        let delta = v - avg
+        avg += delta / (i + 1).to_f64()
+        sum += delta * (v - avg)
+        dot += (patch.data[i] - mean) * (v - p.data[y * p.width + x])
+      }
+      if sum <= 0.0 { continue }
+      let score = (dot / norm.sqrt() / sum.sqrt()).max(-1.0).min(1.0)
+      if score > best.score { best = Hit { x, y, score } }
+    }
+  }
+  if best.score < -1.0 {
+    return Err("no nonconstant window")
+  }
+  Ok(best)
+}

@@ -1,0 +1,157 @@
+import gazo.detect as det
+import gazo.texture as t
+import gazo.matching as m
+import gazo.descriptor as desc
+import gazo as g
+import gazo.feature as ft
+
+fn square() -> Result[g.Plane, String] {
+  let mut data: Array[F64] = []
+  for y in 0..<19 {
+    for x in 0..<19 {
+      data = data.push(if x >= 5 && x <= 13 && y >= 5 && y <= 13 { 1.0 } else { 0.0 })
+    }
+  }
+  g.Plane.new(19, 19, data)
+}
+
+@test fn corners() -> Result[Unit, String] {
+  let p = square()?
+  for method in [ft.Harris(0.04), ft.ShiTomasi] {
+    let pts = ft.corners(p, method, 1, 0.1, 3, 20)?
+    assert pts.len() == 4
+    for q in pts {
+      assert (q.x - 9).abs() == 4 && (q.y - 9).abs() == 4
+    }
+  }
+  assert ft.fast(p, 0.5, 20)?.len() == 4
+  assert ft.fast(p, 1.5, 20)?.is_empty()
+  assert ft.corners(p, ft.Harris(0.3), 1, 0.1, 2, 10).is_err()
+  Ok(())
+}
+
+@test fn descriptors() -> Result[Unit, String] {
+  let mut pixels: Array[F64] = []
+  for y in 0..<33 {
+    for x in 0..<33 {
+      let r = (x - 16) * (x - 16) + (y - 16) * (y - 16)
+      pixels = pixels.push((-r.to_f64() / 18.0).exp())
+    }
+  }
+  let p = g.Plane.new(33, 33, pixels)?
+  let items = desc.sift(p, 0.01, 2, 10)?
+  assert !items.is_empty() && items[0].point.x == 16 && items[0].point.y == 16
+  assert items[0].values.len() == 128
+  let mut norm = 0.0
+  for v in items[0].values { norm += v * v }
+  assert (norm - 1.0).abs() < 1e-8
+  assert desc.brief(p, [items[0].point])?[0].values.len() == 256
+  assert desc.orb(p, 0.1, 2, 10)?.len() > 0
+  Ok(())
+}
+
+@test fn robust_fit() -> Result[Unit, String] {
+  let pairs = [
+    m.Pair { x: 0.0, y: 0.0, u: 3.0, v: 2.0 }, m.Pair { x: 2.0, y: 1.0, u: 1.0, v: 6.0 },
+    m.Pair { x: 0.0, y: 2.0, u: -1.0, v: 2.0 }, m.Pair { x: 10.0, y: 9.0, u: 0.0, v: 0.0 }]
+  let c = m.ransac(pairs, 0.01, 32, 23)?
+  assert c.inliers == [0, 1, 2] && c.model.b == 2.0 && c.model.tx == 3.0 && c.rms < 1e-10
+  assert m.ransac([pairs[0], pairs[0]], 1.0, 10, 0).is_err()
+  let p = g.Plane.new(3, 2, [0.0, 1.0, 2.0, 0.0, 3.0, 4.0])?
+  let hit = m.template(p, g.Plane.new(2, 2, [1.0, 3.0, 5.0, 7.0])?)?
+  assert hit.x == 1 && hit.y == 0 && hit.score > 0.999
+  Ok(())
+}
+
+@test fn textures() -> Result[Unit, String] {
+  let p = g.Plane.new(3, 2, [0.0, 1.0, 0.0, 1.0, 0.0, 1.0])?
+  let gl = t.glcm(p, 2, 1, 0, true)?
+  assert gl.probabilities == [0.0, 0.5, 0.5, 0.0] && gl.contrast == 1.0 && gl.correlation == -1.0
+  assert t.lbp(p)[0] == 255
+  let a = g.Plane.new(4, 4, (0..<16).map(fn(i: Int) { (i % 4).to_f64() }).collect())?
+  let h = t.hog(a, 2, 9)?
+  assert h.rows == 1 && h.columns == 1 && h.values.len() == 36
+  assert (h.values[0] - 0.5).abs() < 1e-8 && h.values[1] == 0.0
+  assert t.glcm(p, 4, 3, 0, false).is_err()
+  Ok(())
+}
+
+@test fn hough() -> Result[Unit, String] {
+  let mut line: Array[Bool] = []
+  let mut ring: Array[Bool] = []
+  for y in 0..<17 {
+    for x in 0..<17 {
+      line = line.push(x == 5)
+      let radius = (x - 8).to_f64().hypot((y - 8).to_f64())
+      ring = ring.push((radius - 5.0).abs() <= 0.5)
+    }
+  }
+  let best = det.hough_lines(g.Mask.new(17, 17, line)?, 180, 12, 1)?[0]
+  assert best.rho == 5 && best.theta == 0.0 && best.votes == 17
+  let circles = det.hough_circles(g.Mask.new(17, 17, ring)?, 3, 6, 0.98, 10)?
+  assert circles.len() == 1 && circles[0].radius == 5 && circles[0].x == 8 && circles[0].y == 8
+  Ok(())
+}
+
+@test fn scales() -> Result[Unit, String] {
+  let mut data: Array[F64] = []
+  for y in 0..<21 {
+    for x in 0..<21 {
+      let r = (x - 10) * (x - 10) + (y - 10) * (y - 10)
+      data = data.push((-r.to_f64() / 8.0).exp())
+    }
+  }
+  let p = g.Plane.new(21, 21, data)?
+  for method in [det.LoG, det.DoG, det.DoH] {
+    let b = det.blobs(p, method, [1.0, 2.0, 3.0], 0.01, 1)?[0]
+    assert b.x == 10 && b.y == 10 && b.sigma == 2.0 && b.bright
+  }
+  assert det.blobs(p, det.DoH, [1.0, 0.5], 0.1, 5).is_err()
+  Ok(())
+}
+
+@test fn ratio_and_mutual() -> Result[Unit, String] {
+  let point = ft.Keypoint { x: 0, y: 0, angle: 0.0, scale: 1.0, score: 1.0 }
+  let a = desc.Descriptor { point, kind: desc.Brief, values: Array.filled(256, 0.0) }
+  let mut bits = a.values
+  bits[40] = 1.0
+  let b = desc.Descriptor { point, kind: desc.Brief, values: bits }
+  let c = desc.Descriptor { point, kind: desc.Brief, values: Array.filled(256, 1.0) }
+  let wrong = desc.Descriptor { point, kind: desc.Sift, values: Array.filled(128, 0.0) }
+  assert m.nearest([a], [b, c], 0.8, true)?[0].distance == 1.0
+  assert m.nearest([a], [b, b], 0.8, true)?.is_empty()
+  assert m.nearest([a], [a], 0.8, true)?.is_empty()
+  assert m.nearest([a, b], [a], 1.0, true)?.len() == 1
+  assert m.nearest([a], [wrong], 1.0, true).is_err()
+  assert m.nearest([wrong], [wrong], 1.0, false)?[0].distance == 0.0
+  assert m.pairs([a], [b], [m.Match { query: 1, train: 0, distance: 1.0 }]).is_err()
+  Ok(())
+}
+
+@test fn no_features() -> Result[Unit, String] {
+  let p = g.Plane.new(12, 12, Array.filled(144, 0.3))?
+  assert desc.sift(p, 0.001, 2, 10)?.is_empty()
+  assert desc.orb(p, 0.1, 2, 10)?.is_empty()
+  assert ft.corners(p, ft.ShiTomasi, 1, 0.05, 3, 10)?.is_empty()
+  assert m.template(p, g.Plane.new(3, 1, [0.3, 0.3, 0.3])?).is_err()
+  assert det.hough_lines(g.Mask.new(2, 2, [false, false, false, false])?, 8, 1, 1)?.is_empty()
+  Ok(())
+}
+
+@test fn orb_quarter_turn() -> Result[Unit, String] {
+  let mut data = Array.filled(41 * 41, 0.0)
+  let mut turned = data
+  for y in 0..<41 {
+    for x in 0..<41 {
+      let v = if x >= 14 && x <= 26 && y >= 14 && y <= 25 && (x <= 19 || y <= 17) { 1.0 } else { 0.0 }
+      data[y * 41 + x] = v
+      turned[x * 41 + 40 - y] = v
+    }
+  }
+  let src = desc.orb(g.Plane.new(41, 41, data)?, 0.2, 1, 30)?
+  let dst = desc.orb(g.Plane.new(41, 41, turned)?, 0.2, 1, 30)?
+  let pairs = m.pairs(src, dst, m.nearest(src, dst, 0.85, true)?)?
+  let fit = m.ransac(pairs, 1.5, 100, 7)?
+  assert fit.inliers.len() >= 2 && (fit.model.b - 1.0).abs() < 0.15
+  Ok(())
+}

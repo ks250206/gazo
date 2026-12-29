@@ -15,6 +15,8 @@ import gazo as g
 import gazo.filter as f
 import gazo.segmentation as s
 import gazo.measure as measure
+import gazo.texture as texture
+import gazo.matching as matching
 
 fn near(actual:Array[F64],expected:Array[F64],tolerance:F64) {
   assert actual.len()==expected.len()
@@ -45,3 +47,21 @@ for i,mask in enumerate([np.array([[1,1,1],[1,0,1],[1,1,1]]),
     print(f"  let mask=g.Mask.new({w},{h},{array(mask.astype(bool)).lower()})?")
     compare('s.distance(mask)?.data',distance_transform_edt(np.pad(mask,1))[1:-1,1:-1])
     print("  Ok(())\n}")
+
+from skimage.feature import graycomatrix, graycoprops
+texture = np.array([[0, 1, 1, 2], [2, 0, 1, 0], [1, 1, 2, 2]], dtype=np.uint8)
+gl = graycomatrix(texture, [1], [0], levels=3, symmetric=True, normed=True)
+print("""
+@test fn texture_reference() -> Result[Unit,String] {""")
+print(f"  let p=g.Plane.new(4,3,{array(texture/2)})?")
+print("  let gl=texture.glcm(p,3,1,0,true)?")
+compare("gl.probabilities",gl)
+names=["contrast","dissimilarity","homogeneity","energy","correlation"]
+compare("["+",".join("gl."+name for name in names)+"]",
+        np.array([graycoprops(gl,name)[0,0] for name in names]))
+patch = np.array([[0, 1, 2], [1, 0, 2]], dtype=np.float32)
+scores=cv2.matchTemplate(texture.astype(np.float32)/2,patch,cv2.TM_CCOEFF_NORMED)
+_,score,_,(x,y)=cv2.minMaxLoc(scores)
+print(f"  let hit=matching.template(p,g.Plane.new(3,2,{array(patch)})?)?")
+print(f"  assert hit.x=={x} && hit.y=={y} && (hit.score-({score})).abs()<1e-6")
+print("  Ok(())\n}")

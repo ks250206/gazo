@@ -3,6 +3,8 @@ import gazo as g
 import gazo.filter as f
 import gazo.segmentation as s
 import gazo.measure as measure
+import gazo.texture as texture
+import gazo.matching as matching
 
 fn near(actual:Array[F64],expected:Array[F64],tolerance:F64) {
   assert actual.len()==expected.len()
@@ -37,5 +39,15 @@ fn near(actual:Array[F64],expected:Array[F64],tolerance:F64) {
   near(shape.hu, [0.21574344023323616, 0.004419927071203326, 0.002765998092809893, 0.00039297602318424685, 7.034883775657328e-08, 1.679930461837398e-05, -4.036237481948022e-07], 1e-9)
   let mask=g.Mask.new(4,3,[false, true, true, true, true, true, false, false, false, true, true, false])?
   near(s.distance(mask)?.data, [0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0], 1e-9)
+  Ok(())
+}
+
+@test fn texture_reference() -> Result[Unit,String] {
+  let p=g.Plane.new(4,3,[0.0, 0.5, 0.5, 1.0, 1.0, 0.0, 0.5, 0.0, 0.5, 0.5, 1.0, 1.0])?
+  let gl=texture.glcm(p,3,1,0,true)?
+  near(gl.probabilities, [0.0, 0.16666666666666666, 0.05555555555555555, 0.16666666666666666, 0.2222222222222222, 0.1111111111111111, 0.05555555555555555, 0.1111111111111111, 0.1111111111111111], 1e-9)
+  near([gl.contrast,gl.dissimilarity,gl.homogeneity,gl.energy,gl.correlation], [0.9999999999999999, 0.7777777777777777, 0.6333333333333333, 0.3849001794597505, -0.0062111801242235734], 1e-9)
+  let hit=matching.template(p,g.Plane.new(3,2,[0.0, 1.0, 2.0, 1.0, 0.0, 2.0])?)?
+  assert hit.x==0 && hit.y==0 && (hit.score-(0.5940885543823242)).abs()<1e-6
   Ok(())
 }

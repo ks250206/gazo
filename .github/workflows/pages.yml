@@ -31,7 +31,8 @@ jobs:
       - name: Verify shape measurements and API index
         run: |
           (cd examples/vision && shiki run) > "$RUNNER_TEMP/vision"
-          node scripts/docs.mjs < "$RUNNER_TEMP/vision"
+          (cd examples/matching && shiki run) > "$RUNNER_TEMP/matching"
+          node scripts/docs.mjs "$RUNNER_TEMP/matching" < "$RUNNER_TEMP/vision"
           git diff --exit-code -- docs/data.js
       - uses: actions/upload-pages-artifact@v3
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

@@ -1,0 +1,128 @@
+import raster.{Plane}
+import std.math
+
+/// Clockwise 8-neighbor local binary patterns. Bit zero points east.
+/// Coordinates at the edge are clamped.
+pub fn lbp(p: Plane) -> Array[Int] {
+  let offsets = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
+  let mut out: Array[Int] = []
+  for i in 0..<p.data.len() {
+    let mut code = 0
+    let mut bit = 1
+    for d in offsets {
+      let x = (i % p.width + d.0).max(0).min(p.width - 1)
+      let y = (i / p.width + d.1).max(0).min(p.height - 1)
+      if p.data[y * p.width + x] >= p.data[i] { code += bit }
+      bit *= 2
+    }
+    out = out.push(code)
+  }
+  out
+}
+
+pub struct Cooccurrence {
+  pub levels: Int, pub probabilities: Array[F64], pub contrast: F64, pub dissimilarity: F64,
+  pub homogeneity: F64, pub energy: F64, pub correlation: F64,
+}
+/// Uniform quantization of [0,1]. Entries at row i, column j describe
+/// the observed frequency of a level i followed by j at (dx,dy).
+pub fn glcm(p: Plane, levels: Int, dx: Int, dy: Int, symmetric: Bool) -> Result[Cooccurrence, String] {
+  if levels < 2 || levels > 256 || (dx == 0 && dy == 0) || dx <= -p.width || dx >= p.width || dy <= -p.height || dy >= p.height {
+    return Err("invalid levels or offset")
+  }
+  let mut counts = Array.filled(levels * levels, 0.0)
+  let mut total = 0.0
+  let mut data: Array[Int] = []
+  for v in p.data {
+    let value = (v.max(0.0).min(1.0) * levels.to_f64()).floor().to_int().unwrap()
+    data = data.push(value.min(levels - 1))
+  }
+  for y in (-dy).max(0)..<p.height.min(p.height - dy) {
+    for x in (-dx).max(0)..<p.width.min(p.width - dx) {
+      let i = data[y * p.width + x]
+      let j = data[(y + dy) * p.width + x + dx]
+      counts[i * levels + j] = counts[i * levels + j] + 1.0
+      total += 1.0
+      if symmetric {
+        counts[j * levels + i] = counts[j * levels + i] + 1.0
+        total += 1.0
+      }
+    }
+  }
+  let mut contrast = 0.0
+  let mut dissimilarity = 0.0
+  let mut homogeneity = 0.0
+  let mut squared = 0.0
+  let mut x = 0.0
+  let mut y = 0.0
+  let mut xx = 0.0
+  let mut yy = 0.0
+  let mut xy = 0.0
+  for k in 0..<counts.len() {
+    let i = (k / levels).to_f64()
+    let j = (k % levels).to_f64()
+    let w = counts[k] / total
+    counts[k] = w
+    contrast += w * (i - j) * (i - j)
+    dissimilarity += w * (i - j).abs()
+    homogeneity += w / (1.0 + (i - j) * (i - j))
+    squared += w * w
+    x += i * w
+    y += j * w
+    xx += i * i * w
+    yy += j * j * w
+    xy += i * j * w
+  }
+  let den = (xx - x * x).max(0.0).sqrt() * (yy - y * y).max(0.0).sqrt()
+  let correlation = if den < 1e-12 { 1.0 } else { (xy - x * y) / den }
+  Ok(Cooccurrence { levels, probabilities: counts, contrast, dissimilarity, homogeneity, energy: squared.sqrt(), correlation })
+}
+
+pub struct Hog { pub columns: Int, pub rows: Int, pub bins: Int, pub values: Array[F64] }
+/// Unsigned gradients, angular interpolation and overlapping 2x2-cell
+/// blocks with two-stage L2-Hys normalization. Drop partial cells.
+pub fn hog(p: Plane, cell: Int, bins: Int) -> Result[Hog, String] {
+  if cell < 1 || bins < 2 || bins > 64 {
+    return Err("invalid cell size or bins")
+  }
+  let w = p.width / cell
+  let h = p.height / cell
+  if w < 2 || h < 2 {
+    return Err("expected at least 2x2 cells")
+  }
+  let mut hist = Array.filled(w * h * bins, 0.0)
+  for y in 0..<(h * cell) {
+    for x in 0..<(w * cell) {
+      let i = y * p.width + x
+      let gx = if x == 0 || x + 1 == p.width { 0.0 } else { p.data[i + 1] - p.data[i - 1] }
+      let gy = if y == 0 || y + 1 == p.height { 0.0 } else { p.data[i + p.width] - p.data[i - p.width] }
+      let mag = gx.hypot(gy)
+      if mag == 0.0 { continue }
+      let angle = gy.atan2(gx) / math.pi()
+      let k = (angle - angle.floor()) * bins.to_f64()
+      let b = k.floor().to_int().unwrap()
+      let offset = (y / cell * w + x / cell) * bins
+      let left = offset + b % bins
+      let right = offset + (b + 1) % bins
+      hist[left] = hist[left] + mag * (1.0 - k + k.floor())
+      hist[right] = hist[right] + mag * (k - k.floor())
+    }
+  }
+  let mut out: Array[F64] = []
+  for y in 0..<(h - 1) {
+    for x in 0..<(w - 1) {
+      let mut block: Array[F64] = []
+      for j in 0..<2 {
+        let i = ((y + j) * w + x) * bins
+        for k in 0..<(2 * bins) { block = block.push(hist[i + k]) }
+      }
+      for cap in [0.2, 1.0] {
+        let mut n = 1e-10
+        for v in block { n += v * v }
+        for i in 0..<block.len() { block[i] = (block[i] / n.sqrt()).min(cap) }
+      }
+      for v in block { out = out.push(v) }
+    }
+  }
+  Ok(Hog { rows: h - 1, columns: w - 1, bins, values: out })
+}

@@ -1,8 +1,8 @@
-# gazo（画像） v0.5.0
+# gazo（画像） v0.6.0
 
-[日本語ガイド・デモ・API 検索](https://ks250206.github.io/gazo/) · [形状計測](examples/vision/src/main.shiki) · [接触した円の分離](examples/particles/src/main.shiki) · [テスト](tests)
+[日本語ガイド・デモ・API 検索](https://ks250206.github.io/gazo/) · [特徴点マッチング](examples/matching/src/main.shiki) · [形状計測](examples/vision/src/main.shiki) · [接触した円の分離](examples/particles/src/main.shiki) · [テスト](tests)
 
-Image processing, quantitative measurements and paired training transforms for Shiki.
+Image processing, feature matching, quantitative measurements and paired training transforms for Shiki.
 
 Shiki の画像を編集し、領域を分けて測り、学習用のバッチに変換するライブラリです。Shiki 0.14.0、Edition 2026 の標準ライブラリだけを使います。
 
@@ -34,6 +34,29 @@ fn analyze(bytes: Array[Int]) -> Result[Array[measure.Region], String] {
 }
 ```
 
+## 2 枚の画像で同じ点を探す
+
+```shiki
+import gazo as g
+import gazo.descriptor as desc
+import gazo.matching as m
+
+fn estimate(a: g.Plane, b: g.Plane) -> Result[m.Consensus, String] {
+  let left = desc.orb(a, 0.15, 1, 60)?
+  let right = desc.orb(b, 0.15, 1, 60)?
+  let matches = m.nearest(left, right, 0.85, true)?
+  let pairs = m.pairs(left, right, matches)?
+  m.ransac(pairs, 1.0, 200, 42)
+}
+```
+
+[サンプル](examples/matching/src/main.shiki)では合成画像のリングだけを別方向に移動します。`(cd examples/matching && shiki run)` は、元の画像と移動後の画像、モデルと誤差、採用した添字、対応点の順に配列を出力します。[デモ](https://ks250206.github.io/gazo/#matching)で候補と外れ値を切り替えられます。
+
+- `orb` の引数は画像、FAST のしきい値、オクターブ数、出力数の上限です。輝度 0〜1 を想定しています。BRIEF と ORB は半径 12 画素の領域を確保できない点を除外します。256 個の 0 または 1 を F64 配列で保持します。比較パターンは gazo 独自です。
+- `sift` は各オクターブで 3 段階の DoG 極値とエッジ応答を調べ、整数座標と主方向 1 つから 128 次元の記述子を作ります。サブピクセル補正は行いません。記述子は gazo 内の同じ方式で比較してください。
+- `nearest` は BRIEF・ORB にハミング距離、SIFT にユークリッド距離を使います。上の例では最小距離が第 2 候補の 0.85 倍未満で、双方向に最近傍となる対応だけを残します。比率を 1 にすると第 2 候補の検査を省略できます。
+- `ransac` は相似変換 `u = a*x - b*y + tx`、`v = b*x + a*y + ty` を推定します。上の設定は許容誤差 1 画素、最大 200 回、乱数シード 42 です。返り値の `inliers` は入力した対応点配列に対する添字で、`rms` は採用した点の二乗平均平方根誤差です。
+
 ## モジュール
 
 | モジュール | 機能 |
@@ -50,7 +73,29 @@ fn analyze(bytes: Array[Int]) -> Result[Array[measure.Region], String] {
 | [gazo.segmentation](src/segmentation.shiki) | 大津法・多値大津法、Niblack、Sauvola、連結成分、距離変換、Watershed、領域成長、SLIC、Random Walker、Chan–Vese |
 | [gazo.contour](src/contour.shiki) | 境界追跡、凸包、最小外接円・回転外接矩形、Feret 径、楕円近似、スネーク |
 | [gazo.measure](src/measure.shiki) | 領域・輝度統計、形状記述子、最近傍、円相当径の分布、ラインプロファイル |
+| [gazo.feature](src/feature.shiki) | Harris、Shi–Tomasi、FAST-9 と応答の局所最大抽出 |
+| [gazo.descriptor](src/descriptor.shiki) | BRIEF、ORB、SIFT |
+| [gazo.matching](src/matching.shiki) | 最近傍照合、相似変換の RANSAC、ゼロ平均正規化相互相関によるテンプレート検索 |
+| [gazo.texture](src/texture.shiki) | HOG、LBP、GLCM とコントラスト・非類似度・均質性・エネルギー・相関 |
+| [gazo.detect](src/detect.shiki) | LoG・DoG・DoH のスケール空間極値、直線・円の Hough 変換 |
 | [gazo.transforms](src/transforms.shiki) | 空間変換の合成、画像とマスクの同期変換、RGB 標準化と NCHW バッチ |
+
+## 直線・円と明暗のかたまりを検出する
+
+```shiki
+import gazo as g
+import gazo.filter as f
+import gazo.detect as detect
+
+fn find_circles(field: g.Plane) -> Result[Array[detect.Circle], String] {
+  let edges = f.canny(field, 1.0, 0.2, 0.5)?
+  detect.hough_circles(edges, 5, 15, 0.6, 10)
+}
+```
+
+- この例は半径 5〜15 画素で、円周の 60% 以上にエッジがある候補を最大 10 個返します。画像外の部分も円周の分母に含めます。直線は法線角 θ と符号付き距離 ρ で表し、`x cos(θ) + y sin(θ) = ρ` を満たします。
+- `detect.blobs(field, detect.LoG, [1.0, 2.0, 4.0], 0.03, 20)` は指定した標準偏差で明暗の極値を検索します。応答の尺度は手法により異なります。DoH では正の Hessian 行列式を使い、トレースから明暗を判別します。
+- `texture.hog` は符号なしの勾配方向と重なりのある 2 × 2 セルで L2-Hys 正規化し、端の不完全なセルは除きます。`lbp` のビット 0 は東で、時計回りに比較します。`glcm` は輝度を 0〜1 に制限した後、指定した階調数に等間隔で量子化します。
 
 ## 画像の編集と入出力
 
@@ -119,7 +164,8 @@ let batch = t.normalize([sample.image],
 ```sh
 shiki test
 (cd examples/vision && shiki run) > /tmp/gazo-vision
-node scripts/docs.mjs < /tmp/gazo-vision
+(cd examples/matching && shiki run) > /tmp/gazo-matching
+node scripts/docs.mjs /tmp/gazo-matching < /tmp/gazo-vision
 ```
 
 [比較テスト](tests/reference.shiki) の期待値は OpenCV・scikit-image・SciPy の小さな数値配列から生成しています。再生成する場合のみ、NumPy、opencv-python-headless、scikit-image、SciPy のある環境で `python scripts/reference.py > tests/reference.shiki` を実行します。通常のテストには Python は不要です。

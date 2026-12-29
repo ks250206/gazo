@@ -1,0 +1,249 @@
+import feature as ft
+import raster.{Plane}
+import filter as f
+import std.math
+
+pub enum Kind { Brief, Orb, Sift }
+pub struct Descriptor {
+  pub point: ft.Keypoint, pub kind: Kind, pub values: Array[F64],
+}
+
+fn half(p: Plane) -> Result[Plane, String] {
+  let mut out: Array[F64] = []
+  for y in 0..<(p.height / 2) {
+    for x in 0..<(p.width / 2) { out = out.push(p.data[2 * (y * p.width + x)]) }
+  }
+  Plane.new(p.width / 2, p.height / 2, out)
+}
+
+// A fixed pattern shared by all images. Coordinates lie inside a disk so
+// rotation does not change the required patch radius.
+fn pattern() -> Array[(Int, Int)] {
+  let mut offsets: Array[(Int, Int)] = []
+  let mut state = 721
+  while offsets.len() < 512 {
+    state = (state * 48271) % 2147483647
+    let x = state % 25 - 12
+    state = (state * 48271) % 2147483647
+    let y = state % 25 - 12
+    if x * x + y * y > 144 { continue }
+    if offsets.len() % 2 == 1 && offsets[offsets.len() - 1] == (x, y) { continue }
+    offsets = offsets.push((x, y))
+  }
+  offsets
+}
+fn direction(p: Plane, i: Int) -> F64 {
+  let mut x = 0.0
+  let mut y = 0.0
+  for v in -12..=12 {
+    for u in -12..=12 {
+      if u * u + v * v <= 144 {
+        let value = p.data[i + v * p.width + u]
+        x += u.to_f64() * value
+        y += v.to_f64() * value
+      }
+    }
+  }
+  if x == 0.0 && y == 0.0 { 0.0 } else { y.atan2(x) }
+}
+fn bits(p: Plane, i: Int, angle: F64, offsets: Array[(Int, Int)]) -> Array[F64] {
+  let a = angle.cos()
+  let b = angle.sin()
+  let mut out: Array[F64] = []
+  let mut first = 0.0
+  for j in 0..<offsets.len() {
+    let x = offsets[j].0.to_f64()
+    let y = offsets[j].1.to_f64()
+    let dx = (a * x - b * y).round().to_int().unwrap()
+    let dy = (b * x + a * y).round().to_int().unwrap()
+    let value = p.data[i + dy * p.width + dx]
+    if j % 2 == 0 { first = value } else { out = out.push(if first < value { 1.0 } else { 0.0 }) }
+  }
+  out
+}
+fn inside(p: Plane, q: ft.Keypoint) -> Bool {
+  q.x >= 12 && q.y >= 12 && q.x < p.width - 12 && q.y < p.height - 12
+}
+
+/// Skip points whose 25x25 support crosses the image boundary.
+pub fn brief(p: Plane, points: Array[ft.Keypoint]) -> Result[Array[Descriptor], String] {
+  let offsets = pattern()
+  let smooth = f.gaussian(p, 1.5)?
+  let mut out: Array[Descriptor] = []
+  for q in points {
+    if !inside(p, q) { continue }
+    out = out.push(Descriptor { point: q, kind: Brief, values: bits(smooth, q.y * p.width + q.x, 0.0, offsets) })
+  }
+  Ok(out)
+}
+
+fn strongest(items: Array[Descriptor], limit: Int) -> Array[Descriptor] {
+  let mut out: Array[Descriptor] = []
+  for item in items.sort_by_key(fn(d: Descriptor) { (-d.point.score, d.point.scale, d.point.y, d.point.x) }) {
+    if out.len() == limit { break }
+    out = out.push(item)
+  }
+  out
+}
+
+/// Multiscale FAST, Harris ranking, intensity-centroid orientation and rotated BRIEF.
+pub fn orb(p: Plane, threshold: F64, octaves: Int, limit: Int) -> Result[Array[Descriptor], String] {
+  if limit < 1 || octaves < 1 || octaves > 12 || !(threshold > 0.0 && threshold.is_finite()) {
+    return Err("invalid ORB settings")
+  }
+  let offsets = pattern()
+  let mut out: Array[Descriptor] = []
+  let mut src = p
+  let mut scale = 1
+  for octave in 0..<octaves {
+    if src.width < 25 || src.height < 25 { break }
+    let response = ft.response(src, ft.Harris(0.04), 2)?
+    let smooth = f.gaussian(src, 1.5)?
+    let pts = ft.fast(src, threshold, src.data.len())?
+    let mut kept = 0
+    for q in pts.sort_by_key(fn(t: ft.Keypoint) { (-response.data[t.y * response.width + t.x], t.y, t.x) }) {
+      if !inside(src, q) { continue }
+      let i = q.y * src.width + q.x
+      let angle = direction(src, i)
+      let point = ft.Keypoint { x: q.x * scale, y: q.y * scale, scale: scale.to_f64(), angle, score: response.data[i] }
+      out = out.push(Descriptor { point, kind: Orb, values: bits(smooth, i, angle, offsets) })
+      kept += 1
+      if kept == limit { break }
+    }
+    if octave + 1 < octaves { src = half(f.gaussian(src, 1.0)?)?
+      scale *= 2
+    }
+  }
+  Ok(strongest(out, limit))
+}
+
+fn gradient(p: Plane, i: Int) -> (F64, F64) {
+  let x = p.data[i + 1] - p.data[i - 1]
+  let y = p.data[i + p.width] - p.data[i - p.width]
+  (x.hypot(y), y.atan2(x))
+}
+fn wrap(a: F64) -> F64 { a - math.tau() * (a / math.tau()).floor() }
+
+fn dominant(p: Plane, x: Int, y: Int, sigma: F64) -> F64 {
+  let mut hist = Array.filled(36, 0.0)
+  let s = 1.5 * sigma
+  let r = (3.0 * s).round().to_int().unwrap()
+  for v in (y - r).max(1)..=(y + r).min(p.height - 2) {
+    for u in (x - r).max(1)..=(x + r).min(p.width - 2) {
+      let (mag, angle) = gradient(p, v * p.width + u)
+      let bin = (36.0 * wrap(angle) / math.tau()).round().to_int().unwrap() % 36
+      let d = ((v - y) * (v - y) + (u - x) * (u - x)).to_f64()
+      hist[bin] = hist[bin] + mag * (-0.5 * d / (s * s)).exp()
+    }
+  }
+  let mut peak = 0
+  let mut best = 0.0
+  for i in 0..<36 {
+    let value = hist[(i + 35) % 36] + 2.0 * hist[i] + hist[(i + 1) % 36]
+    if value > best { peak = i
+      best = value
+    }
+  }
+  math.tau() * peak.to_f64() / 36.0
+}
+
+// Trilinear interpolation across 4 x 4 spatial cells and 8 direction bins.
+fn sift_vector(p: Plane, x: Int, y: Int, sigma: F64, angle: F64) -> Array[F64] {
+  let mut hist = Array.filled(128, 0.0)
+  let size = 3.0 * sigma
+  let r = (3.54 * size).round().to_int().unwrap()
+  let a = angle.cos() / size
+  let b = angle.sin() / size
+  for v in (y - r).max(1)..=(y + r).min(p.height - 2) {
+    for u in (x - r).max(1)..=(x + r).min(p.width - 2) {
+      let dx = (u - x).to_f64()
+      let dy = (v - y).to_f64()
+      let col = a * dx + b * dy
+      let row = a * dy - b * dx
+      if col.abs() >= 2.5 || row.abs() >= 2.5 { continue }
+      let (mag, theta) = gradient(p, v * p.width + u)
+      let weight = mag * (-0.125 * (col * col + row * row)).exp()
+      let h = 8.0 * wrap(theta - angle) / math.tau()
+      let base = h.floor().to_int().unwrap()
+      let left = (col + 1.5).floor().to_int().unwrap()
+      let top = (row + 1.5).floor().to_int().unwrap()
+      for j in top..=(top + 1) {
+        for i in left..=(left + 1) {
+          if i < 0 || j < 0 || i >= 4 || j >= 4 { continue }
+          let w = weight * (1.0 - (col + 1.5 - i.to_f64()).abs()) * (1.0 - (row + 1.5 - j.to_f64()).abs())
+          for k in base..=(base + 1) {
+            let idx = (4 * j + i) * 8 + k % 8
+            hist[idx] = hist[idx] + w * (1.0 - (h - k.to_f64()).abs())
+          }
+        }
+      }
+    }
+  }
+  for cap in [0.2, 1.0] {
+    let mut norm = 1e-24
+    for value in hist { norm += value * value }
+    for i in 0..<128 { hist[i] = (hist[i] / norm.sqrt()).min(cap) }
+  }
+  hist
+}
+fn extremum(dogs: Array[Plane], level: Int, i: Int) -> Bool {
+  let w = dogs[level].width
+  let v = dogs[level].data[i]
+  for k in (level - 1)..=(level + 1) {
+    for y in -1..=1 {
+      for x in -1..=1 {
+        if k == level && x == 0 && y == 0 { continue }
+        let q = dogs[k].data[i + y * w + x]
+        if (v > 0.0 && q >= v) || (v < 0.0 && q <= v) {
+          return false
+        }
+      }
+    }
+  }
+  let d = dogs[level].data
+  let xx = d[i - 1] + d[i + 1] - 2.0 * v
+  let yy = d[i - w] + d[i + w] - 2.0 * v
+  let xy = (d[i + w + 1] - d[i + w - 1] - d[i - w + 1] + d[i - w - 1]) * 0.25
+  (xx + yy) * (xx + yy) < 12.1 * (xx * yy - xy * xy)
+}
+
+/// Three scale intervals per octave, integer extrema, one dominant orientation.
+pub fn sift(p: Plane, contrast: F64, octaves: Int, limit: Int) -> Result[Array[Descriptor], String] {
+  if !(contrast > 0.0 && contrast.is_finite()) || octaves < 1 || octaves > 12 || limit < 1 {
+    return Err("invalid SIFT settings")
+  }
+  let mut base = f.gaussian(p, 1.6)?
+  let mut scale = 1
+  let mut out: Array[Descriptor] = []
+  for octave in 0..<octaves {
+    if base.width < 9 || base.height < 9 { break }
+    let mut levels = [base]
+    let mut dogs: Array[Plane] = []
+    let factor = 2.0.pow(1.0 / 3.0)
+    for k in 0..<5 {
+      let sigma = 1.6 * factor.pow(k.to_f64())
+      let next = f.gaussian(levels[k], sigma * (factor * factor - 1.0).sqrt())?
+      let mut values: Array[F64] = []
+      for i in 0..<next.data.len() { values = values.push(next.data[i] - levels[k].data[i]) }
+      dogs = dogs.push(Plane.new(base.width, base.height, values)?)
+      levels = levels.push(next)
+    }
+    for k in 1..=3 {
+      let sigma = 1.6 * factor.pow(k.to_f64())
+      for y in 3..<(base.height - 3) {
+        for x in 3..<(base.width - 3) {
+          let i = y * base.width + x
+          let score = dogs[k].data[i].abs()
+          if score < contrast || !extremum(dogs, k, i) { continue }
+          let angle = dominant(levels[k], x, y, sigma)
+          let point = ft.Keypoint { x: x * scale, y: y * scale, scale: sigma * scale.to_f64(), angle, score }
+          out = out.push(Descriptor { point, kind: Sift, values: sift_vector(levels[k], x, y, sigma, angle) })
+        }
+      }
+    }
+    if octave + 1 < octaves { base = half(levels[3])?
+      scale *= 2
+    }
+  }
+  Ok(strongest(out, limit))
+}

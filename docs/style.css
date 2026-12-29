@@ -61,3 +61,7 @@ input{width:100%;padding:14px 16px;margin:10px 0;background:white;border:1px sol
 #results a:hover,#results a:focus{background:#eff4ff}
 #results b{color:var(--blue)}
 @media(max-width:600px){th,td{font-size:11px;padding:10px 3px}nav{gap:11px}header{padding:18px 0}}
+#vision{max-width:510px;margin:30px auto}
+#matching canvas{image-rendering:auto;margin:28px 0 24px}
+#matching figcaption{line-height:1.65;min-height:3em}
+#start h2:not(:first-of-type){margin-top:54px}
