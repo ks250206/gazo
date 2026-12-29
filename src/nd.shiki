@@ -73,3 +73,10 @@ pub fn plane(src: ImageND) -> Result[Plane, String] {
   }
   Plane.new(src.shape[1], src.shape[0], src.data)
 }
+
+impl ImageND {
+  /// Scalar images with at least two dimensions, last axis contiguous.
+  pub fn new(shape: Array[Int], data: Array[F64]) -> Result[Self, String] {
+    image(shape, data)
+  }
+}

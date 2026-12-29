@@ -99,3 +99,16 @@ pub fn crop(v: Volume, x: Int, y: Int, z: Int, w: Int, h: Int, d: Int) -> Result
   }
   create(w, h, d, values)
 }
+
+impl Volume {
+  /// Scalar values in ZYX order with X contiguous.
+  pub fn new(width: Int, height: Int, depth: Int, data: Array[F64]) -> Result[Self, String] {
+    create(width, height, depth, data)
+  }
+}
+impl Spacing {
+  /// Positive sample intervals in XYZ order.
+  pub fn new(x: F64, y: F64, z: F64) -> Result[Self, String] {
+    spacing(x, y, z)
+  }
+}

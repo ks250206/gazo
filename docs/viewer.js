@@ -44,24 +44,75 @@ for (const [id, area, feret, circularity, euler] of gallery.shapes) {
 }
 
 const search = document.querySelector('#query')
+const scope = document.querySelector('#scope')
+const kind = document.querySelector('#kind')
 const results = document.querySelector('#results')
+const moduleName = item => item.path.split('.').length===2 ? 'gazo' : item.path.split('.')[1]
+for (const name of [...new Set(apiIndex.map(moduleName))].sort()) {
+  scope.add(new Option(name==='gazo'?'gazo（ルート）':name, name))
+}
 function render() {
-  const query = search.value.trim().toLowerCase()
-  const matches = signatures.filter(([module, sig]) =>
-    ('gazo.' + module + '.' + sig).toLowerCase().includes(query))
+  const terms = search.value.toLowerCase().trim().split(/\s+/)
+  const matches = apiIndex.filter(item => {
+    if ((scope.value && scope.value!==moduleName(item)) || (kind.value && kind.value!==item.kind)) return false
+    const words = [item.path, ...item.aliases, item.desc, item.signature].join(' ').toLowerCase()
+    return terms.every(q=>words.includes(q))
+  })
   results.replaceChildren()
-  for (const [module, sig, line] of matches) {
+  results.scrollTop = 0
+  const fragment = document.createDocumentFragment()
+  for (const {path,kind,signature,module,line,desc,aliases} of matches) {
     const a = document.createElement('a')
     a.href = 'https://github.com/ks250206/gazo/blob/main/src/' + module + '.shiki#L' + line
     const name = document.createElement('b')
-    name.textContent = module + '.'
-    a.append(name, sig)
-    results.append(a)
+    name.textContent = path
+    const tag = document.createElement('small')
+    tag.textContent = kind==='fn' ? '関数' : kind==='struct' ? '構造体' : '列挙型'
+    a.append(name,tag)
+    if (desc) {
+      const summary = document.createElement('span')
+      summary.textContent = desc
+      a.append(summary)
+    }
+    if (aliases.length) a.append(document.createElement('br'),aliases.join(', '))
+    const code = document.createElement('code')
+    code.textContent = signature
+    a.append(code)
+    fragment.append(a)
   }
+  if (!matches.length) results.textContent = '一致する項目がありません。検索語を短くするか、絞り込みを解除してください。'
+  results.append(fragment)
   document.querySelector('#count').textContent = matches.length + ' 件'
 }
-search.addEventListener('input', render)
+for (const el of [search,scope,kind]) el.addEventListener('input', render)
+document.querySelector('#reset').addEventListener('click',()=>{
+  search.value=scope.value=kind.value=''
+  render()
+  search.focus()
+})
 render()
+
+for (const {name,ms,rss} of gallery.performance) {
+  const row=document.createElement('div')
+  row.className='timing'
+  const delta = rss[1]-rss[0]
+  const heading=document.createElement('h3')
+  heading.textContent = name+'　'+(ms[0]/ms[1]).toFixed(1)+' 倍'
+  row.append(heading)
+  for (const [i,value] of ms.entries()) {
+    const line=document.createElement('div')
+    const bar=document.createElement('i')
+    bar.style.width=(100*value/Math.max(...ms))+'%'
+    const track=document.createElement('span')
+    track.append(bar)
+    line.append(i?'v1.0':'v0.9',track,value.toLocaleString('ja-JP')+' ms')
+    row.append(line)
+  }
+  const label=document.createElement('small')
+  label.textContent = 'ピーク RSS　'+rss.join(' → ')+' MiB（'+(delta>=0?'+':'')+delta.toFixed(2)+' MiB）'
+  row.append(label)
+  document.querySelector('#timings').append(row)
+}
 
 // The two frames and all correspondences come from the Shiki example.
 // The controls only select which pairs to draw.

@@ -1,10 +1,27 @@
-# gazo（画像） v0.9.0
+# gazo（画像） v1.0.0
 
-[日本語ガイド・デモ・API 検索](https://ks250206.github.io/gazo/) · [3D計測とFFT](examples/volume/src/main.shiki) · [データ拡張](examples/augmentation/src/main.shiki) · [分類用バッチ](examples/folder/src/main.shiki) · [位置合わせ・特徴点マッチング](examples/matching/src/main.shiki) · [形状計測](examples/vision/src/main.shiki) · [接触した円の分離](examples/particles/src/main.shiki) · [テスト](tests)
+[日本語ガイド・デモ・API 検索](https://ks250206.github.io/gazo/) · [入門](examples/quickstart/src/main.shiki) · [性能比較](bench) · [3D計測とFFT](examples/volume/src/main.shiki) · [データ拡張](examples/augmentation/src/main.shiki) · [分類用バッチ](examples/folder/src/main.shiki) · [位置合わせ・特徴点マッチング](examples/matching/src/main.shiki) · [形状計測](examples/vision/src/main.shiki) · [接触した円の分離](examples/particles/src/main.shiki) · [テスト](tests)
 
 Image processing, volumetric measurements, FFT filtering, registration and training transforms for Shiki.
 
 Shiki の画像を編集し、領域を分けて測り、学習用のバッチに変換するライブラリです。Shiki 0.14.0、Edition 2026 の標準ライブラリだけを使います。
+
+## v1.0 で変わったこと
+
+- [API 検索](https://ks250206.github.io/gazo/#api)は、関数・メソッド・型とルートの再公開を合わせて268件です。日本語の処理名、引数、型で探せます。
+- v0.9.0 の260件の公開宣言を維持しました。従来の `vol.create`、`vol.spacing`、`nd.image` も引き続き使えます。新しく `g.Volume.new`、`g.Spacing.new`、`g.ImageND.new` と、`g.decode_tiff`、`g.encode_tiff` をルートから使えるようにしました。
+- [ベンチマーク](bench)では 1024 × 1024 画素でボックス平滑化、Sobel、Sauvola 法を比較しています。平滑化と局所二値化は作業領域を画像幅に比例する量に抑えました。浮動小数点の加算順序が変わるため、しきい値付近などで丸めの差が生じることがあります。
+- [公開 API 一覧](api/v1.json)に記録した関数・メソッド・型・再公開について、CI で削除やシグネチャ変更を検出します。新しい宣言は追加できます。数値結果や境界の扱いは別途テストします。
+
+```shiki
+import gazo as g
+import gazo.volume as vol
+
+let v = g.Volume.new(2, 1, 2, [1.0, 2.0, 3.0, 4.0])?
+let p = vol.project(v, vol.Z, vol.Maximum)?
+assert p.data == [3.0, 4.0]
+```
+
 
 ## 試す
 
@@ -14,10 +31,13 @@ Shiki の画像を編集し、領域を分けて測り、学習用のバッチ�
 git clone https://github.com/ks250206/gazo.git
 cd gazo
 shiki test
+(cd examples/quickstart && shiki run)
 (cd examples/particles && shiki run)
 ```
 
-このサンプルでは接触した円を生成します。4近傍ラベリングで1領域、距離変換に基づく Watershed で2領域になり、画素の縦横を 2 として計測すると面積は 1144 と 1100 です。
+入門例では8×5画素の PNG から孤立点を除き、2領域の面積と重心を `[6, 2, 1.5]`、`[4, 5.5, 2.5]` と出力します。
+
+次の particles サンプルでは接触した円を生成します。4近傍ラベリングで1領域、距離変換に基づく Watershed で2領域になり、画素の縦横を 2 として計測すると面積は 1144 と 1100 です。
 
 別のプロジェクトでは隣に gazo を置き、`shiki add gazo --path ../gazo` で追加します。
 
@@ -362,6 +382,8 @@ let batch = t.normalize([sample.image],
 
 ```sh
 shiki test
+shiki doc --frontend stage0 --format json > /tmp/gazo-api.json
+node scripts/api.mjs /tmp/gazo-api.json
 (cd examples/vision && shiki run) > /tmp/gazo-vision
 (cd examples/matching && shiki run) > /tmp/gazo-matching
 (cd examples/folder && shiki run --policy policy.json)
@@ -370,7 +392,9 @@ shiki test
 node scripts/docs.mjs /tmp/gazo-matching /tmp/gazo-augmentation /tmp/gazo-volume < /tmp/gazo-vision
 ```
 
-[比較テスト](tests/reference.shiki) の期待値は OpenCV・scikit-image・SciPy の小さな数値配列から生成しています。再生成する場合のみ、NumPy、opencv-python-headless、scikit-image、SciPy のある環境で `python scripts/reference.py > tests/reference.shiki` を実行します。通常のテストには Python は不要です。
+API 宣言と [日本語の解説](api/ja.txt) から `docs/api.js` を生成します。API の説明を追加するときは `api/ja.txt` にモジュール名、関数名、説明を既存の行と同じ形式で記入します。
+
+[比較テスト](tests/reference.shiki) の期待値は OpenCV・scikit-image・SciPy の小さな数値配列から生成しています。再生成する場合のみ、NumPy、opencv-python-headless、scikit-image 0.26、SciPy のある環境で `python scripts/reference.py > tests/reference.shiki` を実行します。通常のテストには Python は不要です。
 
 [3Dの比較テスト](tests/science_reference.shiki)は NumPy の多次元 FFT と SciPy の連結成分を使って検証します。期待値は `python scripts/science_reference.py > tests/science_reference.shiki` で再生成できます。
 

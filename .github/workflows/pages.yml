@@ -23,6 +23,14 @@ jobs:
           unzip -q "$RUNNER_TEMP/shiki.zip" -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$dist" >> "$GITHUB_PATH"
       - run: shiki test
+      - name: Check public API and quick start
+        run: |
+          shiki doc --frontend stage0 --format json > "$RUNNER_TEMP/api.json"
+          node scripts/api.mjs "$RUNNER_TEMP/api.json"
+          git diff --exit-code -- docs/api.js
+          (cd examples/quickstart && shiki run) > "$RUNNER_TEMP/quickstart"
+          printf '[6, 2, 1.5]\n[4, 5.5, 2.5]\n' | diff - "$RUNNER_TEMP/quickstart"
+          python3 bench/run.py --size 64 --repeats 1
       - name: Check particle measurements
         working-directory: examples/particles
         run: |

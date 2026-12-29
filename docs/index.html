@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="style.css">
 <script defer src="particles.js"></script>
 <script defer src="data.js"></script>
+<script defer src="api.js"></script>
 <script defer src="viewer.js"></script>
 </head>
 <body>
@@ -18,11 +19,11 @@
 <main>
 <section class="hero">
 <div>
-<div class="eyebrow">SHIKI &nbsp; / &nbsp; GAZO &nbsp; 0.9.0</div>
+<div class="eyebrow">SHIKI &nbsp; / &nbsp; GAZO &nbsp; 1.0.0</div>
 <h1>gazo<span>画像</span></h1>
-<h2>画像を重ね、立体を測る。</h2>
-<p>Shiki の画像処理ライブラリ。16枚の断面を重ねると、どんな形が見えるでしょうか。3D表示と断面を切り替えて、球と楕円体の広がりを比べてみてください。</p>
-<a class="cta" href="#start">使ってみる <span>↓</span></a>
+<h2>画像を読み、分けて、測る。</h2>
+<p>Shiki の標準ライブラリだけで、画像編集から領域分割、3D計測、学習データの拡張まで。断面の位置を動かして、立体の中をのぞいてみてください。</p>
+<div class="actions"><a class="cta" href="#start">使ってみる <span>↓</span></a><a href="#bench">処理速度を見る</a></div>
 </div>
 <figure id="volume">
 <div class="strip"><b>01 &nbsp; / &nbsp; 3D 領域分割</b><span>40 × 28 × 16</span></div>
@@ -36,12 +37,43 @@
 </section>
 <section id="start">
 <div class="eyebrow">01 &nbsp; / &nbsp; QUICK START</div>
-<h2>16枚の断面から体積を求める</h2>
-<p><a href="https://github.com/ks250206/shiki-lang/releases/tag/v0.14.0">Shiki 0.14.0</a> を用意して、合成画像を使ったサンプルを実行します。外部画像は不要です。</p>
+<h2>最初の一枚から、面積と重心を求める</h2>
+<p><a href="https://github.com/ks250206/shiki-lang/releases/tag/v0.14.0">Shiki 0.14.0</a> を用意し、次の3行を実行します。<a href="https://github.com/ks250206/gazo/blob/main/examples/quickstart/src/main.shiki">入門サンプル</a>が8×5画素の PNG を作るので、外部画像は不要です。</p>
 <pre><code>git clone https://github.com/ks250206/gazo.git
-cd gazo/examples/volume
+cd gazo/examples/quickstart
 shiki run</code></pre>
-<p>別の Shiki プロジェクトから使う場合は、隣に gazo を置き、<code>shiki add gazo --path ../gazo</code> で追加します。</p>
+<p>白い領域は、横3×縦2画素の長方形、2×2画素の正方形、右上の1画素です。大津法で二値化し、面積が2画素未満の領域を取り除きます。</p>
+<div class="steps">
+<div><b>入力</b><pre>·······■
+·■■■····
+·■■■·■■·
+·····■■·
+········</pre></div>
+<div><b>領域番号</b><pre>········
+·111····
+·111·22·
+·····22·
+········</pre></div>
+<div><b>面積・重心 X・重心 Y</b><pre>[6, 2, 1.5]
+[4, 5.5, 2.5]</pre></div>
+</div>
+<p>左上の画素中心は (0, 0) です。下のコードでは <code>false</code> が上下左右だけをつなぐ4近傍、<code>1.0, 1.0</code> が横と縦の画素間隔です。面積は間隔を掛けた値、重心は画素座標で返ります。</p>
+<pre><code><em>import</em> gazo <em>as</em> g
+<em>import</em> gazo.segmentation <em>as</em> seg
+<em>import</em> gazo.morphology <em>as</em> morph
+<em>import</em> gazo.measure <em>as</em> measure
+
+<em>fn</em> analyze(bytes: Array[Int]) -> Result[Array[measure.Region], String] {
+  <em>let</em> field = g.decode_gray(bytes)?
+  <em>let</em> mask = seg.otsu(field)?
+  <em>let</em> clean = morph.remove_small(mask, 2, false)?
+  <em>let</em> ids = seg.label(clean, false)?
+  measure.regions(ids, 1.0, 1.0)
+}</code></pre>
+<p>自分のプロジェクトで使う場合は、隣に gazo を置き、<code>shiki add gazo --path ../gazo</code> で追加します。型や関数を探すには<a href="#api">日本語の API 検索</a>を使えます。</p>
+<h2>16枚の断面から体積を求める</h2>
+<pre><code>cd ../volume
+shiki run</code></pre>
 <p><a href="#volume">冒頭の立体</a>は、16ビットのマルチページ TIFF に保存した合成画像を読み戻して作りました。スライダーで Z を動かすと、その位置の断面が表示されます。最大値投影と平均値投影は、奥行き方向の16個の値を1画素にまとめた画像です。</p>
 <pre><code><em>import</em> gazo.precision <em>as</em> raw
 <em>import</em> gazo.volume <em>as</em> vol
@@ -179,12 +211,24 @@ shiki run --policy policy.json</code></pre>
 <em>let</em> shapes = m.shapes(ids, Some(field), 1.0, 1.0)?</code></pre>
 <p>7つのデモは Shiki で計算した画像やラベルを使っています。<a href="https://github.com/ks250206/gazo/blob/main/examples/vision/src/main.shiki">形状計測のコードを見る ↗</a></p>
 </section>
+<section id="bench">
+<div class="eyebrow">03 &nbsp; / &nbsp; BENCHMARKS</div>
+<h2>1024 × 1024 画素の処理速度</h2>
+<p>同じ合成画像で各処理を3回ずつ実行し、中央値を比較しました。棒は各処理の実行時間です。短いほど速く、処理ごとに目盛りが異なります。</p>
+<div id="timings"></div>
+<p>平滑化と Sauvola 法の半径は7画素です。窓を移動するたびに列ごとの和を更新し、作業用の配列を画像の幅に比例するサイズに抑えました。Sobel は専用の勾配計算を使います。</p>
+<p>Linux x86_64・AMD EPYC 9V74・Shiki 0.14.0 の stage0 インタープリタで測定しました。処理時間は関数の呼び出し部分のみ、ピーク RSS はコンパイルを含むプロセス全体の最大常駐メモリです。環境や入力によって結果は変わります。<a href="https://github.com/ks250206/gazo/tree/main/bench">測定手順と全試行の値 ↗</a></p>
+<p>OpenCV と平滑化・Sobel の画素値を、scikit-image と連結成分・小領域の除去結果を照合しています。<a href="https://github.com/ks250206/gazo/blob/main/scripts/reference.py">比較用データの生成コード ↗</a></p>
+</section>
 <section id="api">
-<div class="eyebrow">03 &nbsp; / &nbsp; MODULES</div>
+<div class="eyebrow">04 &nbsp; / &nbsp; API REFERENCE</div>
 <h2>目的から探す</h2>
-<p>関数名や引数の型で絞り込めます。各行からソースを開けます。</p>
-<label for="query">関数を検索</label> <span id="count" aria-live="polite"></span>
-<input type="search" id="query" placeholder="例　fft3、volume、Plane">
+<p>日本語の説明、関数名、型名を検索できます。空白で区切るとすべての語を含む項目が表示されます。各項目から実装を開けます。</p>
+<label for="query">API を検索</label> <span id="count" aria-live="polite"></span>
+<input type="search" id="query" placeholder="例　重心、平滑化、Volume.new">
+<div class="filters"><select id="scope" aria-label="モジュール"><option value="">全モジュール</option></select>
+<select id="kind" aria-label="宣言の種類"><option value="">すべての種類</option><option value="fn">関数</option><option value="struct">構造体</option><option value="enum">列挙型</option></select>
+<button id="reset">解除</button></div>
 <div id="results"></div>
 <dl>
 <dt><a href="https://github.com/ks250206/gazo/blob/main/src/nd.shiki">gazo.nd ↗</a></dt><dd>多次元画像の任意の軸から時刻やチャンネルを選択し、3次元の Volume や2次元の Plane に変換します。</dd>
@@ -233,6 +277,6 @@ shiki run --policy policy.json</code></pre>
 <p>この例では左右反転してから時計回りに90度回転します。<code>normalize</code> は RGB 値を 255 で割り、指定した平均と標準偏差で標準化します。出力は NCHW 順の <code>std.nn.Batch</code> で、上限は合計 1,048,576 要素です。</p>
 </section>
 </main>
-<footer>gazo &nbsp; / &nbsp; v0.9.0 <a href="https://github.com/ks250206/gazo/blob/main/LICENSE">MIT License ↗</a></footer>
+<footer>gazo &nbsp; / &nbsp; v1.0.0 <a href="https://github.com/ks250206/gazo/blob/main/LICENSE">MIT License ↗</a></footer>
 </body>
 </html>

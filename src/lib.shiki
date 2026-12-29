@@ -1,3 +1,6 @@
 pub import std.image.{Image, rgb, png, jpeg, crop, resize, flip_horizontal, flip_vertical, rotate90}
 pub import raster.{Plane, Mask, Labels, gray, decode_gray, preview}
 pub import io.{decode}
+pub import volume.{Volume, Spacing}
+pub import nd.{ImageND}
+pub import precision.{decode_tiff, encode_tiff}

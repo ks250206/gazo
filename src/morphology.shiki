@@ -1,4 +1,5 @@
 import segmentation as seg
+import std.signal as sig
 import raster.{Plane}
 import raster.{Mask}
 
@@ -122,11 +123,12 @@ pub fn remove_small(m: Mask, minimum: Int, eight: Bool) -> Result[Mask, String] 
   if minimum < 1 {
     return Err("invalid area")
   }
-  let cc = seg.label(m, eight)?
-  let mut sizes = Array.filled(m.data.len() + 1, 0)
-  for k in cc.data { sizes[k] = sizes[k] + 1 }
+  if minimum == 1 {
+    return Ok(m)
+  }
+  let cc = sig.connected_components2d(m.data, m.height, m.width, eight)?
   let mut out: Array[Bool] = []
-  for k in cc.data { out = out.push(k > 0 && sizes[k] >= minimum) }
+  for k in cc.labels { out = out.push(k > 0 && cc.areas[k - 1] >= minimum) }
   Mask.new(m.width, m.height, out)
 }
 

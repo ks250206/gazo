@@ -1,0 +1,177 @@
+lib.rgb RGB8 の行優先データから画像を作る
+lib.png PNG のバイト列に変換する
+lib.jpeg JPEG のバイト列に変換する
+lib.crop 指定した矩形を切り抜く
+lib.resize 幅と高さを指定して拡縮する
+lib.flip_horizontal 左右を反転する
+lib.flip_vertical 上下を反転する
+lib.rotate90 90度回転する
+augment.plan 入力サイズとシードを指定して変換を抽選する
+augment.replay 同じ寸法の画像と注釈に抽選済みの操作を再適用する
+augment.apply シード付きデータ拡張を画像と注釈に適用する
+camera.calibrate 平面上の対応点からカメラの内部パラメータを推定する
+camera.fit_distortion 理想点と観測点からレンズの歪み係数を求める
+camera.distort 理想座標にレンズ歪みを適用する
+camera.undistort_point 観測点の歪みを補正する
+camera.undistort_maps 画像全体のレンズ補正用座標マップを作る
+color.channels RGB8 を指定した色空間のチャンネルに変換する
+color.rgb 色空間のチャンネルを RGB8 に変換する
+color.rgba 透明度を含む RGBA8 画像を作る
+color.over RGBA の前景を RGB の背景に重ねる
+contour.trace 画素間隔を指定し、マスクの輪郭を追跡する
+contour.hull 点群の凸包を求める
+contour.bounds 点群の外接図形を求める
+contour.fit_ellipse 点群に楕円を当てはめる
+contour.snake エッジ画像に合わせて輪郭の頂点を反復更新する
+datasets.from_paths クラス別の相対パスからデータセットを構築する
+datasets.image_folder フォルダを再帰的に走査し、クラス別に索引を作る
+datasets.batches シード付きで読み込み順とバッチの区切りを決める
+datasets.load バッチに含まれる画像を読み込み、データ拡張を適用する
+datasets.collate 画像を標準化し、NCHW 入力と分類ラベルをまとめる
+descriptor.brief 特徴点の周辺から BRIEF 記述子を作る
+descriptor.orb 向きを補正した ORB 記述子を作る
+descriptor.sift 勾配方向から128次元の SIFT 記述子を作る
+detect.hough_lines エッジからハフ変換で直線を検出する
+detect.hough_circles 指定した半径の候補から円を検出する
+detect.blobs スケールを変えて明暗のかたまりを検出する
+draw.shape 画像に図形を描く
+draw.text 画像に文字を描く
+edit.thumbnail 縦横比を保って指定枠に収める
+edit.autocontrast 画素値の範囲を広げてコントラストを調整する
+edit.resample 補間法を選んで画像を拡縮する
+edit.rotate 角度、補間法、境界条件を指定して回転する
+edit.pad 境界条件を指定して余白を追加する
+edit.adjust 明るさ・コントラスト・彩度・ガンマを調整する
+edit.remap 座標マップで画像を再サンプリングする
+exposure.histogram 0〜1 の濃淡を256階級で集計する
+exposure.lut 256要素の変換表で画素値を置き換える
+exposure.equalize ヒストグラムを平坦化する
+exposure.clahe タイルごとにコントラストを制限して平坦化する
+feature.response Harris または Shi–Tomasi のコーナー応答を求める
+feature.corners 応答の強さと最小間隔でコーナーを選ぶ
+feature.fast FAST 法で特徴点を検出する
+filter.gaussian ガウシアン平滑化を行う。画像端は反射して補う
+filter.median 奇数幅の窓の中央値でノイズを抑える
+filter.sobel Sobel 勾配の大きさを求める。端の画素を複製する
+filter.edges Sobel・Scharr・Prewitt・Roberts で輪郭を強調する
+filter.laplacian 4近傍のラプラシアンを求める
+filter.canny 強弱2つのしきい値で Canny エッジを検出する
+filter.box_blur 半径 r の正方形で平均化する。端の画素を複製する
+filter.bilateral 距離と濃淡の差に応じてエッジを保ちながら平滑化する
+filter.high_pass 低周波成分を引いて細部を抽出する
+filter.unsharp アンシャープマスクで画像を鮮明にする
+flow.lucas_kanade ピラミッド型 Lucas–Kanade 法で点を追跡する
+frequency.fft3 3次元画像を複素スペクトルに変換する
+frequency.fft2 2次元画像を複素スペクトルに変換する
+frequency.ifft3 逆 FFT で実数の3次元画像に戻す
+frequency.ifft2 深さ1のスペクトルを2次元画像に戻す
+frequency.power 入力の平均二乗値で検算できるパワースペクトルを求める
+frequency.filter 標本間隔に応じてスペクトルに周波数フィルタをかける
+frequency.filter2 2次元画像で指定の周波数帯を通す、または抑える
+frequency.filter3 ボクセル間隔を考慮して3次元画像の周波数を選別する
+io.metadata JPEG・TIFF の向きと解像度を読み取る
+io.bmp 非圧縮24ビット BMP を読み込む
+io.decode PNG・JPEG・BMP・単ページ TIFF を画像に変換する
+io.encode_bmp 非圧縮 BMP のバイト列を作る
+io.orient EXIF の向きに応じて回転・反転する
+matching.nearest 最近傍の記述子を距離比と相互照合で絞る
+matching.pairs 照合結果を2画像の対応座標に変換する
+matching.ransac 外れ値を除いて相似変換を推定する
+matching.template 正規化相互相関でテンプレートを検索する
+measure.regions 面積、重心、等価円直径、外接矩形を求める
+measure.shapes 輪郭、形状指標、輝度統計を領域ごとに集計する
+measure.nearest 重心間の距離から最近傍の領域を求める
+measure.distribution 等価円直径の分布を集計する
+measure.profile 線分に沿って画素値を抽出する
+mix.labeled 画像にクラス番号から作った one-hot ラベルを付ける
+mix.mixup 画像と分類ラベルを同じ重みで混合する
+mix.cutmix 矩形を貼り替え、実面積に合わせてラベルを混合する
+mix.beta 対称ベータ分布から混合比を抽選する
+mix.batch バッチ内の異なる画像同士に MixUp・CutMix を適用する
+morphology.dilate 正方形でマスクを膨張する
+morphology.erode 正方形でマスクを収縮する。画像外は背景とする
+morphology.opening 収縮後に膨張して小さな前景を取り除く
+morphology.closing 膨張後に収縮して細い隙間を埋める
+morphology.binary 円・楕円・十字の構造要素で二値画像を膨張・収縮する
+morphology.grayscale 構造要素内の最大値・最小値で濃淡画像を処理する
+morphology.hat 白または黒のトップハットで細部を抽出する
+morphology.reconstruct 種を含む連結領域をマスク内で復元する
+morphology.fill_holes 外側につながらない背景の穴を埋める
+morphology.remove_small 最小面積に満たない連結領域を取り除く
+morphology.thin Zhang–Suen 法で細線化する
+morphology.medial 中心軸と局所的な太さを求める
+nd.image 形状と一次元の値から多次元画像を作る
+nd.at 軸順に添字を渡して要素を取得する
+nd.select 指定軸の位置を固定し、次元を1つ減らす
+nd.volume ZYX 配列をボリュームに変換する
+nd.plane YX 配列を平面画像に変換する
+nd.ImageND.new 最後の軸を連続に並べた多次元画像を作る
+precision.from_image Gray8・Gray16・F32 を元の値のまま平面画像に変換する
+precision.to_image 平面画像を指定したグレースケール型に変換する
+precision.decode_tiff 単一チャンネルのマルチページ TIFF を元の画素値で読み込む
+precision.encode_tiff ボリュームを指定精度のマルチページ TIFF に書き出す
+raster.Plane.new 有限な F64 の値から濃淡画像を作る
+raster.Mask.new 真偽値から二値マスクを作る
+raster.Labels.new 背景を0とする領域番号の画像を作る
+raster.gray 画像を0〜1の濃淡に変換する
+raster.decode_gray 画像のバイト列を読み、濃淡を0〜1に正規化する
+raster.preview 表示範囲を指定して濃淡画像を RGB8 に変換する
+regions3d.mask 真偽値から3次元マスクを作る
+regions3d.threshold 指定値を超えたボクセルを前景とする
+regions3d.otsu 全断面に共通のしきい値を大津法で求める
+regions3d.label 6・18・26近傍で3次元領域を分ける
+regions3d.remove_small 小さい領域を除いて3次元マスクに戻す
+regions3d.measure 体積・表面積・等体積球直径・重心を測る
+registration.phase_correlation 位相相関で平行移動をサブピクセル単位で推定する
+registration.stitch 濃淡画像を重ねて合成する
+registration.stitch_rgb RGB 画像を重ねて合成する
+restoration.nonlocal_means 似たパッチの平均でノイズを抑える
+restoration.total_variation 全変動を抑えてノイズを取り除く
+restoration.rolling_ball 球を転がす方法で背景を推定する
+restoration.background 多項式で背景を推定する
+restoration.richardson_lucy Richardson–Lucy 法でぼけを反復復元する
+restoration.wiener ウィーナーフィルタでぼけを復元する
+segmentation.threshold しきい値を超える画素を前景とする
+segmentation.otsu 大津法でしきい値を自動決定し二値化する
+segmentation.label 4近傍または8近傍の連結成分を分ける
+segmentation.distance 背景までのユークリッド距離を画素単位で求める
+segmentation.watershed 距離変換と分水嶺で接触した物体を分離する
+segmentation.watershed_on 指定した標高画像とマーカーで分水嶺処理を行う
+segmentation.adaptive Niblack・Sauvola 法で局所二値化する。端では窓を切り詰める
+segmentation.multi_otsu 複数のしきい値を求めて濃淡を分類する
+segmentation.grow 種から濃淡の許容差内で領域を広げる
+segmentation.random_walker 2種類の種を固定して前景の確率を推定する
+segmentation.slic 濃淡と位置からスーパーピクセルを作る
+segmentation.chan_vese 領域の濃淡と境界の長さを使って二相に分ける
+targets.sample 画像・マスク・枠・キーポイントを検証してまとめる
+targets.plain RGB8 画像だけの学習サンプルを作る
+targets.affine 画像と注釈に同じアフィン変換を適用する
+targets.crop_resize 画像と注釈を一緒に切り抜いて拡縮する
+texture.lbp 局所二値パターンを求める
+texture.glcm 濃度共起行列とテクスチャ統計量を求める
+texture.hog 勾配方向ヒストグラムを計算する
+transform.matrix 3×3 の変換行列を検証する
+transform.translation 平行移動の変換行列を作る
+transform.similarity 相似変換を行列に変換する
+transform.inverse 変換行列の逆行列を求める
+transform.compose 座標変換を順番に合成する
+transform.project 座標を変換して投影先を求める
+transform.affine 対応点からアフィン変換を推定する
+transform.homography 対応点から射影変換を推定する
+transform.maps 出力画素から入力画像を参照するマップを作る
+transform.sample 指定座標で濃淡を双一次補間する
+transform.remap 座標マップで濃淡画像を再サンプリングする
+transform.warp 変換行列で濃淡画像を変形する
+transform.robust_homography 外れ値を含む対応点から射影変換を推定する
+transforms.paired 画像とマスクに同じ一連の処理を適用する
+transforms.compose 画像の切り抜き・反転・回転を順に適用する
+transforms.normalize RGB を標準化して NCHW バッチを作る
+volume.spacing 正の標本間隔を XYZ 順で指定する
+volume.create 幅・高さ・深さと配列からボリュームを作る
+volume.stack 同じ寸法の断面を Z 方向に積み重ねる
+volume.at XYZ 座標でボクセルの値を取得する
+volume.slice X・Y・Z のいずれかに直交する断面を取得する
+volume.project 指定軸に沿って最大値・最小値・平均値を投影する
+volume.crop 直方体の範囲を切り出す
+volume.Volume.new X が連続する ZYX 順の値からボリュームを作る
+volume.Spacing.new 正の標本間隔を XYZ 順で指定する

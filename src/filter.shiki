@@ -20,9 +20,17 @@ pub fn sobel(p: Plane) -> Result[Plane, String] {
     for x in 0..<w {
       let l = (x - 1).max(0)
       let r = (x + 1).min(w - 1)
-      let gx = a[top + r] - a[top + l] + 2.0 * (a[mid + r] - a[mid + l]) + a[bottom + r] - a[bottom + l]
-      let gy = a[bottom + l] - a[top + l] + 2.0 * (a[bottom + x] - a[top + x]) + a[bottom + r] - a[top + r]
-      out = out.push(gx.hypot(gy))
+      let diag = a[bottom + r] - a[top + l]
+      let cross = a[top + r] - a[bottom + l]
+      let gx = diag + cross + 2.0 * (a[mid + r] - a[mid + l])
+      let gy = diag - cross + 2.0 * (a[bottom + x] - a[top + x])
+      // Scale before squaring outside the normal range of squared F64.
+      let peak = gx.abs().max(gy.abs())
+      let magnitude = if peak > 1e150 || (peak > 0.0 && peak < 1e-150) {
+        let ratio = gx.abs().min(gy.abs()) / peak
+        peak * (1.0 + ratio * ratio).sqrt()
+      } else { (gx * gx + gy * gy).sqrt() }
+      out = out.push(magnitude)
     }
   }
   Plane.new(w, p.height, out)
@@ -43,6 +51,9 @@ fn gradient(p: Plane, x: Int, y: Int, op: Operator) -> (F64, F64) {
   (a * (diag + cross) + b * (at(p, x + 1, y) - at(p, x - 1, y)), a * (diag - cross) + b * (at(p, x, y + 1) - at(p, x, y - 1)))
 }
 pub fn edges(p: Plane, op: Operator) -> Result[Plane, String] {
+  if op == Sobel {
+    return sobel(p)
+  }
   let mut data: Array[F64] = []
   for i in 0..<p.data.len() {
     let (x, y) = gradient(p, i % p.width, i / p.width, op)
@@ -105,25 +116,39 @@ pub fn canny(p: Plane, sigma: F64, low: F64, high: F64) -> Result[Mask, String] 
   Mask.new(p.width, p.height, strong)
 }
 
+/// Separable box filter, replicated edges. Column sums are the only scratch
+/// image data; the horizontal pass emits each output row immediately.
 pub fn box_blur(p: Plane, r: Int) -> Result[Plane, String] {
   if r < 0 || r > 4096 {
     return Err("invalid radius")
   }
-  let mut src = p
-  for axis in 0..<2 {
-    let mut out = Array.filled(p.data.len(), 0.0)
-    let w = src.width
-    for y in 0..<src.height {
-      let mut sum = 0.0
-      for j in (-r)..=r { sum += at(src, j, y) }
-      for x in 0..<w {
-        out[x * src.height + y] = sum / (2 * r + 1).to_f64()
-        sum += at(src, x + r + 1, y) - at(src, x - r, y)
-      }
-    }
-    src = Plane.new(src.height, w, out)?
+  if r == 0 {
+    return Ok(p)
   }
-  Ok(src)
+  let w = p.width
+  let h = p.height
+  let width = (2 * r + 1).to_f64()
+  let mut cols = Array.filled(w, 0.0)
+  for x in 0..<w {
+    let mut sum = 0.0
+    for k in (-r)..=r { sum += p.data[k.max(0).min(h - 1) * w + x] }
+    cols[x] = sum
+  }
+  let mut out: Array[F64] = []
+  for y in 0..<h {
+    let mut sum = 0.0
+    for k in (-r)..=r { sum += cols[k.max(0).min(w - 1)] / width }
+    for x in 0..<w {
+      out = out.push(sum / width)
+      sum += cols[(x + r + 1).min(w - 1)] / width - cols[(x - r).max(0)] / width
+    }
+    if y + 1 < h {
+      let add = (y + r + 1).min(h - 1) * w
+      let drop = (y - r).max(0) * w
+      for x in 0..<w { cols[x] = cols[x] + (p.data[add + x] - p.data[drop + x]) }
+    }
+  }
+  Plane.new(w, h, out)
 }
 
 pub fn bilateral(p: Plane, r: Int, spatial: F64, range_sigma: F64) -> Result[Plane, String] {

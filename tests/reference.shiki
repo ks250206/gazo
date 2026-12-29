@@ -2,6 +2,7 @@
 import gazo as g
 import gazo.filter as f
 import gazo.segmentation as s
+import gazo.morphology as morph
 import gazo.measure as measure
 import gazo.texture as texture
 import gazo.matching as matching
@@ -72,5 +73,59 @@ fn near(actual:Array[F64],expected:Array[F64],tolerance:F64) {
   }
   near(distorted, [18.42097920820197, 16.00053708307786, 107.2387096998878, 57.4940185138108, 505.0636478651299, 347.1237833957095, 598.419907571222, 446.01466395864645], 1e-9)
   near(mapped, [40.0, 75.0, 140.09661835748793, 94.68599033816426, 517.8508306822199, 241.95828914810886, 618.2136602451839, 303.50262697022765], 1e-9)
+  Ok(())
+}
+
+@test fn opencv_windows_1_7() -> Result[Unit,String] {
+  let p=g.Plane.new(7,1,[198.0, 244.0, 67.0, 53.0, 202.0, 212.0, 131.0])?
+  near(f.box_blur(p,3)?.data, [165.14285714285714, 165.7142857142857, 167.7142857142857, 158.14285714285714, 148.57142857142856, 132.42857142857142, 141.57142857142856], 1e-9)
+  near(f.sobel(p)?.data, [184.0, 524.0, 764.0, 540.0, 636.0, 284.0, 324.0], 1e-9)
+  assert f.edges(p,f.Sobel)?==f.sobel(p)?
+  assert s.adaptive(p,3,s.Niblack(0.25))?.data==[true, true, false, false, true, true, false]
+  assert s.adaptive(p,3,s.Sauvola(0.2,128.0))?.data==[true, true, false, false, true, true, false]
+  Ok(())
+}
+
+@test fn opencv_windows_5_1() -> Result[Unit,String] {
+  let p=g.Plane.new(1,5,[38.0, 213.0, 131.0, 39.0, 34.0])?
+  near(f.box_blur(p,1)?.data, [96.33333333333333, 127.33333333333333, 127.66666666666666, 68.0, 35.666666666666664], 1e-9)
+  near(f.sobel(p)?.data, [700.0, 372.0, 696.0, 388.0, 20.0], 1e-9)
+  assert f.edges(p,f.Sobel)?==f.sobel(p)?
+  assert s.adaptive(p,1,s.Niblack(0.25))?.data==[false, true, true, false, false]
+  assert s.adaptive(p,1,s.Sauvola(0.2,128.0))?.data==[false, true, true, false, true]
+  Ok(())
+}
+
+@test fn opencv_windows_3_5() -> Result[Unit,String] {
+  let p=g.Plane.new(5,3,[105.0, 176.0, 103.0, 215.0, 2.0, 108.0, 134.0, 244.0, 60.0, 211.0, 18.0, 86.0, 191.0, 147.0, 240.0])?
+  near(f.box_blur(p,9)?.data, [96.11080332409972, 98.46260387811634, 100.81440443213296, 103.16620498614958, 105.5180055401662, 97.46260387811634, 100.71468144044321, 103.96675900277009, 107.21883656509695, 110.47091412742382, 98.81440443213296, 102.96675900277009, 107.1191135734072, 111.27146814404432, 115.42382271468144], 1e-9)
+  near(f.sobel(p)?.data, [241.26748641290231, 143.17821063276352, 95.25754563287887, 338.3725757209056, 678.9167842968681, 399.60230229567, 477.7970280359642, 51.264022471905186, 223.6604569431083, 671.148269758628, 392.4589150471677, 697.2417084483687, 127.94530081249565, 188.403821617291, 463.8706716316521], 1e-9)
+  assert f.edges(p,f.Sobel)?==f.sobel(p)?
+  assert s.adaptive(p,9,s.Niblack(0.25))?.data==[false, true, false, true, false, false, true, true, false, true, false, false, true, true, true]
+  assert s.adaptive(p,9,s.Sauvola(0.2,128.0))?.data==[false, true, false, true, false, false, true, true, false, true, false, false, true, true, true]
+  Ok(())
+}
+
+@test fn opencv_windows_8_9() -> Result[Unit,String] {
+  let p=g.Plane.new(9,8,[192.0, 234.0, 211.0, 34.0, 238.0, 216.0, 37.0, 250.0, 190.0, 80.0, 35.0, 99.0, 232.0, 201.0, 57.0, 125.0, 218.0, 164.0, 78.0, 29.0, 248.0, 59.0, 132.0, 177.0, 82.0, 132.0, 72.0, 214.0, 155.0, 45.0, 85.0, 176.0, 173.0, 79.0, 39.0, 38.0, 63.0, 202.0, 222.0, 87.0, 153.0, 127.0, 67.0, 135.0, 38.0, 124.0, 35.0, 62.0, 63.0, 5.0, 98.0, 184.0, 166.0, 198.0, 214.0, 15.0, 198.0, 29.0, 86.0, 22.0, 38.0, 123.0, 116.0, 91.0, 112.0, 107.0, 146.0, 159.0, 95.0, 193.0, 162.0, 124.0])?
+  near(f.box_blur(p,2)?.data, [157.92000000000002, 144.28, 156.8, 162.72, 144.8, 149.6, 166.12, 156.48, 153.44, 150.76, 138.28, 147.44, 150.76, 137.68, 140.68, 149.08, 135.84, 128.44, 134.44, 129.24, 140.16, 145.08, 134.48, 132.44, 132.64000000000001, 116.72, 106.8, 112.36, 111.04, 115.36, 118.28, 121.52, 122.08, 121.44, 115.16, 110.28, 131.6, 116.8, 111.16, 107.32000000000001, 107.88, 100.68, 106.24000000000001, 102.64, 97.24000000000001, 130.84, 119.0, 113.92, 106.28, 107.96000000000001, 107.60000000000001, 111.76, 109.16, 109.12, 116.84, 112.36, 111.52, 105.68, 113.64, 115.72, 120.88, 122.4, 128.92000000000002, 112.0, 108.76, 107.04, 98.8, 115.4, 123.16, 129.4, 134.12, 145.36], 1e-9)
+  near(f.sobel(p)?.data, [541.0970338118664, 626.6258851978587, 461.55606376690577, 307.405269961333, 372.6472863177726, 729.6094845874744, 263.4274093559742, 498.0040160480636, 258.5652722234755, 555.533977358721, 537.3062441475997, 247.81444671366518, 116.55899793666725, 231.46490014686893, 426.2980178232125, 318.1351913888182, 379.8973545577805, 524.1831740908897, 559.7213592494037, 372.1558813185679, 230.63824487712353, 373.001340480165, 169.59363195591985, 316.9384798348096, 167.31407591712062, 530.456407256996, 583.8441572885696, 131.0267148332736, 305.1327579923205, 269.8629281690985, 92.35799911215054, 334.5982665824795, 343.1267987202399, 314.5695471592888, 128.41339493993607, 187.3018953454556, 411.0960958218893, 324.8661262735775, 292.6567955814455, 208.08652046684813, 483.663105890867, 234.0, 266.7283262047734, 525.9144417108167, 628.504574366806, 356.9313659514949, 247.72969139770066, 296.4354904528134, 360.3803546254984, 314.35330442036076, 379.2255265669757, 301.0813843464919, 80.95677859203639, 225.57482128996577, 466.5190242637485, 183.412104289766, 265.70660511172844, 430.88977708922266, 389.1580655723327, 195.80091930325557, 337.17947743004765, 124.61942063739504, 226.88322987827902, 304.1052449399714, 37.73592452822641, 120.33287165193059, 220.43593173527768, 372.15050718761626, 377.878287283088, 518.9296676814691, 273.35325130680263, 136.41847382227965], 1e-9)
+  assert f.edges(p,f.Sobel)?==f.sobel(p)?
+  assert s.adaptive(p,2,s.Niblack(0.25))?.data==[true, true, true, false, true, true, false, true, true, false, false, false, true, true, false, true, true, true, false, false, true, false, true, true, false, true, false, true, true, false, false, true, true, false, false, false, false, true, true, false, true, true, false, true, false, true, false, false, false, false, true, true, true, true, true, false, true, false, false, false, false, true, true, true, true, true, true, true, true, true, true, false]
+  assert s.adaptive(p,2,s.Sauvola(0.2,128.0))?.data==[true, true, true, false, true, true, false, true, true, false, false, false, true, true, false, false, true, true, false, false, true, false, true, true, false, true, false, true, true, false, false, true, true, false, false, false, false, true, true, false, true, true, false, true, false, true, false, false, false, false, true, true, true, true, true, false, true, false, false, false, false, true, true, false, true, true, true, true, true, true, true, false]
+  Ok(())
+}
+
+@test fn skimage_objects_1() -> Result[Unit,String] {
+  let m=g.Mask.new(9,8,[false, true, true, true, true, true, false, true, false, false, false, true, false, true, true, false, true, false, false, false, false, false, false, false, true, true, false, false, false, false, false, false, true, false, true, false, false, false, false, false, true, true, false, true, false, false, true, false, false, false, false, true, false, false, false, true, false, false, false, true, false, false, true, false, false, false, false, true, false, false, false, true])?
+  assert s.label(m,false)?.data==[0, 1, 1, 1, 1, 1, 0, 2, 0, 0, 0, 1, 0, 1, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 0, 0, 3, 0, 2, 0, 0, 0, 0, 0, 3, 3, 0, 2, 0, 0, 4, 0, 0, 0, 0, 5, 0, 0, 0, 4, 0, 0, 0, 6, 0, 0, 7, 0, 0, 0, 0, 8, 0, 0, 0, 7]
+  assert morph.remove_small(m,4,false)?.data==[false, true, true, true, true, true, false, true, false, false, false, true, false, true, true, false, true, false, false, false, false, false, false, false, true, true, false, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+  Ok(())
+}
+
+@test fn skimage_objects_2() -> Result[Unit,String] {
+  let m=g.Mask.new(9,8,[false, true, true, true, true, true, false, true, false, false, false, true, false, true, true, false, true, false, false, false, false, false, false, false, true, true, false, false, false, false, false, false, true, false, true, false, false, false, false, false, true, true, false, true, false, false, true, false, false, false, false, true, false, false, false, true, false, false, false, true, false, false, true, false, false, false, false, true, false, false, false, true])?
+  assert s.label(m,true)?.data==[0, 1, 1, 1, 1, 1, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 3, 0, 0, 0, 0, 1, 0, 0, 0, 3]
+  assert morph.remove_small(m,4,true)?.data==[false, true, true, true, true, true, false, true, false, false, false, true, false, true, true, false, true, false, false, false, false, false, false, false, true, true, false, false, false, false, false, false, true, false, true, false, false, false, false, false, true, true, false, true, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, true, false, false, false, false]
   Ok(())
 }

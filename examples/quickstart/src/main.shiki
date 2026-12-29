@@ -1,0 +1,30 @@
+import gazo as g
+import gazo.segmentation as seg
+import gazo.morphology as morph
+import gazo.measure as measure
+
+// Decode PNG bytes, remove isolated bright pixels, and measure in pixel units.
+fn analyze(bytes: Array[Int]) -> Result[Array[measure.Region], String] {
+  let field = g.decode_gray(bytes)?
+  let mask = seg.otsu(field)?
+  let clean = morph.remove_small(mask, 2, false)?
+  let ids = seg.label(clean, false)?
+  measure.regions(ids, 1.0, 1.0)
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let rows = ["00000001", "01110000", "01110110", "00000110", "00000000"]
+  let mut pixels: Array[Int] = []
+  for row in rows {
+    for c in row.chars() {
+      let v = if c == '1' { 255 } else { 0 }
+      pixels = pixels.push(v).push(v).push(v)
+    }
+  }
+  let bytes = g.png(g.rgb(8, 5, pixels)?)?
+  let regions = analyze(bytes)?
+  assert regions.len() == 2
+  assert regions[0].area == 6.0 && regions[1].area == 4.0
+  for item in regions { println([item.area, item.cx, item.cy]) }
+  Ok(())
+}

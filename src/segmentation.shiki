@@ -168,49 +168,74 @@ fn flood(mask: Mask, initial: Array[Int], d: Array[F64]) -> Result[Labels, Strin
 
 pub enum Local { Niblack(F64), Sauvola(F64, F64) }
 /// Cropped window, population standard deviation, foreground strictly above threshold.
+/// Maintain the first two moments of each column in the current vertical window.
 pub fn adaptive(p: Plane, r: Int, method: Local) -> Result[Mask, String] {
   if r < 1 || r > 4096 {
     return Err("invalid radius")
   }
-  let stride = p.width + 1
-  let mut a = Array.filled(stride * (p.height + 1), 0.0)
-  let mut b = a
-  for y in 0..<p.height {
-    let mut s = 0.0
-    let mut q = 0.0
-    for x in 0..<p.width {
-      let v = p.data[y * p.width + x]
-      s += v
-      q += v * v
-      let j = (y + 1) * stride + x + 1
-      a[j] = a[j - stride] + s
-      b[j] = b[j - stride] + q
+  if let Sauvola(_, scale) = method {
+    if !(scale > 0.0 && scale.is_finite()) {
+      return Err("invalid scale")
     }
   }
+  let w = p.width
+  let h = p.height
+  let mut a = Array.filled(w, 0.0)
+  let mut b = Array.filled(w, 0.0)
   let mut out: Array[Bool] = []
-  for i in 0..<p.data.len() {
-    let l = (i % p.width - r).max(0)
-    let u = (i % p.width + r + 1).min(p.width)
-    let t = (i / p.width - r).max(0)
-    let v = (i / p.width + r + 1).min(p.height)
-    let n = ((u - l) * (v - t)).to_f64()
-    let mean = (a[v * stride + u] - a[t * stride + u] - a[v * stride + l] + a[t * stride + l]) / n
-    let stddev = ((b[v * stride + u] - b[t * stride + u] - b[v * stride + l] + b[t * stride + l]) / n - mean * mean).max(0.0).sqrt()
-    let level = match method {
-      Niblack(k) => mean - k * stddev,
-      Sauvola(k, range_max) => {
-        if !(range_max > 0.0 && range_max.is_finite()) {
-          return Err("invalid scale")
-        }
-        mean * (1.0 + k * (stddev / range_max - 1.0))
-      },
+  // Center to avoid catastrophic cancellation on high-offset images.
+  let origin = p.data[0]
+  for y in (-r)..<h {
+    let add = y + r
+    let drop = y - r - 1
+    if add < h && add >= 0 {
+      let start = add * w
+      for x in 0..<w {
+        let v = p.data[start + x] - origin
+        a[x] = a[x] + v
+        b[x] = b[x] + v * v
+      }
     }
-    if !level.is_finite() {
-      return Err("invalid local threshold")
+    if drop >= 0 {
+      let start = drop * w
+      for x in 0..<w {
+        let v = p.data[start + x] - origin
+        a[x] = a[x] - v
+        b[x] = b[x] - v * v
+      }
     }
-    out = out.push(p.data[i] > level)
+    if y < 0 { continue }
+    let rows = (y + r + 1).min(h) - (y - r).max(0)
+    let mut sum = 0.0
+    let mut squares = 0.0
+    for j in 0..<r.min(w) {
+      sum += a[j]
+      squares += b[j]
+    }
+    for x in 0..<w {
+      if x + r < w {
+        sum += a[x + r]
+        squares += b[x + r]
+      }
+      if x > r {
+        sum -= a[x - r - 1]
+        squares -= b[x - r - 1]
+      }
+      let n = (rows * ((x + r + 1).min(w) - (x - r).max(0))).to_f64()
+      let centered = sum / n
+      let mean = origin + centered
+      let stddev = (squares / n - centered * centered).max(0.0).sqrt()
+      let level = match method {
+        Niblack(k) => mean - k * stddev,
+        Sauvola(k, scale) => mean * (1.0 + k * (stddev / scale - 1.0)),
+      }
+      if !level.is_finite() {
+        return Err("invalid local threshold")
+      }
+      out = out.push(p.data[y * w + x] > level)
+    }
   }
-  Mask.new(p.width, p.height, out)
+  Mask.new(w, h, out)
 }
 
 /// Maximum between-class variance by dynamic programming over occupied bins.
