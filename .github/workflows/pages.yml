@@ -28,11 +28,13 @@ jobs:
         run: |
           shiki run > "$RUNNER_TEMP/areas"
           printf '1\n2\n1144\n1100\n' | diff - "$RUNNER_TEMP/areas"
-      - name: Verify registration, shape measurements and API index
+      - name: Verify training examples, measurements and API index
         run: |
           (cd examples/vision && shiki run) > "$RUNNER_TEMP/vision"
           (cd examples/matching && shiki run) > "$RUNNER_TEMP/matching"
-          node scripts/docs.mjs "$RUNNER_TEMP/matching" < "$RUNNER_TEMP/vision"
+          (cd examples/folder && shiki run --policy policy.json)
+          (cd examples/augmentation && shiki run) > "$RUNNER_TEMP/augmentation"
+          node scripts/docs.mjs "$RUNNER_TEMP/matching" "$RUNNER_TEMP/augmentation" < "$RUNNER_TEMP/vision"
           git diff --exit-code -- docs/data.js
       - uses: actions/upload-pages-artifact@v5
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

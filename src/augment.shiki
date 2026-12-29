@@ -1,0 +1,297 @@
+import std.math
+import std.random as rng
+import std.image as im
+import targets as gt
+import transform as geo
+import edit
+import color
+
+pub struct Affine {
+  pub degrees: F64, pub translate_x: F64, pub translate_y: F64,
+  pub min_scale: F64, pub max_scale: F64, pub shear: F64,
+}
+pub struct Window {
+  pub min_area: F64, pub max_area: F64, pub min_ratio: F64, pub max_ratio: F64,
+}
+
+pub enum Op {
+  RandomCrop(Int, Int), RandomResizedCrop(Int, Int, Window),
+  RandomHorizontalFlip(F64), RandomVerticalFlip(F64),
+  RandomRotation(F64), RandomAffine(Affine),
+  ColorJitter(F64, F64, F64, F64), GaussianNoise(F64),
+  RandomErasing(F64, Window, Int), RandAugment(Int, Int),
+  RandomApply(F64, Array[Op]), RandomChoice(Array[Op]),
+}
+
+/// Resolved actions contain all random choices, including the noise stream.
+pub enum Action {
+  Crop(Int, Int, Int, Int, Int, Int), Spatial(geo.Matrix), Adjust(F64, F64, F64, F64),
+  Noise(F64, Int), Erase(Int, Int, Int, Int, Int), Invert, AutoContrast,
+  Posterize(Int), Solarize(Int),
+}
+pub struct Plan { pub width: Int, pub height: Int, pub actions: Array[Action] }
+
+fn valid_window(w: Window) -> Bool {
+  w.min_area > 0.0 && w.min_area <= w.max_area && w.max_area <= 1.0 && w.min_ratio > 0.0 && w.min_ratio <= w.max_ratio && w.max_ratio.is_finite()
+}
+fn probability(p: F64) -> Bool { p >= 0.0 && p <= 1.0 }
+fn size(w: Int, h: Int) -> Bool { w > 0 && h > 0 && w <= 715827882 / h }
+fn valid_affine(a: Affine) -> Bool {
+  a.degrees >= 0.0 && a.degrees <= 360.0 && probability(a.translate_x) && probability(a.translate_y) &&
+    a.min_scale > 0.0 && a.min_scale <= a.max_scale && a.max_scale.is_finite() && a.shear >= 0.0 && a.shear < 90.0
+}
+fn check(ops: Array[Op], depth: Int) -> Bool {
+  if depth > 32 {
+    return false
+  }
+  for op in ops {
+    let ok = match op {
+      RandomCrop(w, h) => size(w, h),
+      RandomResizedCrop(w, h, window) => size(w, h) && valid_window(window),
+      RandomHorizontalFlip(p) => probability(p),
+      RandomVerticalFlip(p) => probability(p),
+      RandomRotation(d) => d >= 0.0 && d <= 360.0,
+      RandomAffine(a) => valid_affine(a),
+      ColorJitter(b, c, s, h) => probability(b) && probability(c) && probability(s) && h >= 0.0 && h <= 0.5,
+      GaussianNoise(sd) => sd >= 0.0 && sd.is_finite(),
+      RandomErasing(p, window, fill) => probability(p) && valid_window(window) && fill >= 0 && fill <= 255,
+      RandAugment(n, m) => n >= 1 && n <= 64 && m >= 0 && m <= 30,
+      RandomApply(p, items) => probability(p) && check(items, depth + 1),
+      RandomChoice(items) => !items.is_empty() && check(items, depth + 1),
+    }
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+fn lerp(lo: F64, hi: F64, u: F64) -> F64 { lo + (hi - lo) * u }
+fn signed(radius: F64, u: F64) -> F64 { (2.0 * u - 1.0) * radius }
+
+// Rejection sampling in area and log-aspect space. A failed erase is a
+// no-op; resized crops fall back to the largest centered allowed aspect.
+fn rectangle(w: Int, h: Int, window: Window, seed: Int) -> Result[Option[(Int, Int, Int, Int)], String] {
+  let draws = rng.uniform(seed, 40)?
+  for k in 0..<10 {
+    let area = (w * h).to_f64() * lerp(window.min_area, window.max_area, draws[4 * k])
+    let ratio = lerp(window.min_ratio.ln(), window.max_ratio.ln(), draws[4 * k + 1]).exp()
+    let cw = (area * ratio).sqrt().round().to_int().unwrap_or(0)
+    let ch = (area / ratio).sqrt().round().to_int().unwrap_or(0)
+    if cw > 0 && ch > 0 && cw <= w && ch <= h {
+      let x = (draws[4 * k + 2] * (w - cw + 1).to_f64()).floor().to_int().unwrap()
+      let y = (draws[4 * k + 3] * (h - ch + 1).to_f64()).floor().to_int().unwrap()
+      return Ok(Some((x, y, cw, ch)))
+    }
+  }
+  Ok(None)
+}
+
+fn center(w: Int, h: Int, window: Window) -> (Int, Int, Int, Int) {
+  let ratio = w.to_f64() / h.to_f64()
+  let cw = if ratio > window.max_ratio { (h.to_f64() * window.max_ratio).round().to_int().unwrap().max(1) } else { w }
+  let ch = if ratio < window.min_ratio { (w.to_f64() / window.min_ratio).round().to_int().unwrap().max(1) } else { h }
+  ((w - cw) / 2, (h - ch) / 2, cw, ch)
+}
+
+fn spatial(w: Int, h: Int, angle: F64, tx: F64, ty: F64, scale: F64, shear: F64) -> Result[Action, String] {
+  let x = (w - 1).to_f64() / 2.0
+  let y = (h - 1).to_f64() / 2.0
+  let theta = math.pi() * angle / 180.0
+  let a = scale * theta.cos()
+  let b = scale * theta.sin()
+  let c = a * shear - b
+  let d = b * shear + a
+  Ok(Spatial(geo.matrix([a, c, x + tx - a * x - c * y, b, d, y + ty - b * x - d * y, 0.0, 0.0, 1.0])?))
+}
+
+fn resolve(op: Op, w: Int, h: Int, seed: Int) -> Result[Array[Action], String] {
+  let u = rng.uniform(seed, 5)?
+  match op {
+    RandomCrop(cw, ch) => {
+      if cw > w || ch > h {
+        return Err("crop exceeds input")
+      }
+      let x = (u[0] * (w - cw + 1).to_f64()).floor().to_int().unwrap()
+      let y = (u[1] * (h - ch + 1).to_f64()).floor().to_int().unwrap()
+      Ok([Crop(x, y, cw, ch, cw, ch)])
+    },
+    RandomResizedCrop(width, height, window) => {
+      let (x, y, cw, ch) = rectangle(w, h, window, seed)?.unwrap_or(center(w, h, window))
+      Ok([Crop(x, y, cw, ch, width, height)])
+    },
+    RandomHorizontalFlip(p) => {
+      if u[0] >= p {
+        return Ok([])
+      }
+      Ok([Spatial(geo.matrix([-1.0, 0.0, (w - 1).to_f64(), 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])?)])
+    },
+    RandomVerticalFlip(p) => {
+      if u[0] >= p {
+        return Ok([])
+      }
+      Ok([Spatial(geo.matrix([1.0, 0.0, 0.0, 0.0, -1.0, (h - 1).to_f64(), 0.0, 0.0, 1.0])?)])
+    },
+    RandomRotation(angle) => Ok([spatial(w, h, signed(angle, u[0]), 0.0, 0.0, 1.0, 0.0)?]),
+    RandomAffine(a) => {
+      let phi = signed(a.shear, u[4]) * math.pi() / 180.0
+      Ok([spatial(w, h, signed(a.degrees, u[0]), signed(a.translate_x, u[1]) * w.to_f64(), signed(a.translate_y, u[2]) * h.to_f64(), lerp(a.min_scale, a.max_scale, u[3]), phi.sin() / phi.cos())?])
+    },
+    ColorJitter(b, c, s, hue) => Ok([Adjust(1.0 + signed(b, u[0]), 1.0 + signed(c, u[1]), 1.0 + signed(s, u[2]), 360.0 * signed(hue, u[3]))]),
+    GaussianNoise(sd) => Ok([Noise(sd, seed)]),
+    RandomErasing(p, window, fill) => {
+      if u[0] >= p {
+        return Ok([])
+      }
+      let seed2 = rng.rng(seed).next_u64().0
+      if let Some(rect) = rectangle(w, h, window, seed2)? {
+        return Ok([Erase(rect.0, rect.1, rect.2, rect.3, fill)])
+      }
+      Ok([])
+    },
+    RandAugment(n, magnitude) => {
+      let mut actions: Array[Action] = []
+      let mut random = rng.rng(seed)
+      let level = magnitude.to_f64() / 30.0
+      for j in 0..<n {
+        let (index, next) = random.next_int(0, 12)?
+        let (positive, rest) = next.next_bool()
+        random = rest
+        let v = if positive { level } else { -level }
+        let action = match index {
+          0 => spatial(w, h, 30.0 * v, 0.0, 0.0, 1.0, 0.0)?,
+          1 => spatial(w, h, 0.0, 0.3 * w.to_f64() * v, 0.0, 1.0, 0.0)?,
+          2 => spatial(w, h, 0.0, 0.0, 0.3 * h.to_f64() * v, 1.0, 0.0)?,
+          3 => spatial(w, h, 0.0, 0.0, 0.0, 1.0, 0.3 * v)?,
+          4 => Adjust(1.0 + 0.9 * v, 1.0, 1.0, 0.0),
+          5 => Adjust(1.0, 1.0 + 0.9 * v, 1.0, 0.0),
+          6 => Adjust(1.0, 1.0, 1.0 + 0.9 * v, 0.0),
+          7 => Adjust(1.0, 1.0, 1.0, 90.0 * v),
+          8 => Posterize(8 - (4.0 * level).round().to_int().unwrap()),
+          9 => Solarize((256.0 * (1.0 - level)).round().to_int().unwrap()),
+          10 => AutoContrast,
+          _ => Invert,
+        }
+        actions = actions.push(action)
+      }
+      Ok(actions)
+    },
+    RandomApply(p, items) => {
+      if u[0] >= p {
+        return Ok([])
+      }
+      expand(w, h, items, rng.rng(seed).next_u64().0)
+    },
+    RandomChoice(items) => {
+      let (i, next) = rng.rng(seed).next_int(0, items.len())?
+      resolve(items[i], w, h, next.next_u64().0)
+    },
+  }
+}
+
+fn expand(width: Int, height: Int, ops: Array[Op], seed: Int) -> Result[Array[Action], String] {
+  let mut w = width
+  let mut h = height
+  let mut random = rng.rng(seed)
+  let mut actions: Array[Action] = []
+  for op in ops {
+    let (subseed, rest) = random.next_u64()
+    random = rest
+    for step in resolve(op, w, h, subseed)? {
+      if let Crop(_, _, _, _, cw, ch) = step {
+        w = cw
+        h = ch
+      }
+      actions = actions.push(step)
+    }
+  }
+  Ok(actions)
+}
+
+pub fn plan(width: Int, height: Int, ops: Array[Op], seed: Int) -> Result[Plan, String] {
+  if !size(width, height) || !check(ops, 0) {
+    return Err("invalid augmentation parameters")
+  }
+  Ok(Plan { width, height, actions: expand(width, height, ops, seed)? })
+}
+
+fn photo(image: im.Image, op: Action) -> Result[im.Image, String] {
+  let mut pixels = image.pixels
+  match op {
+    Adjust(b, c, s, h) => {
+      if !h.is_finite() {
+        return Err("invalid hue")
+      }
+      let adjusted = edit.adjust(image, b, c, s, 1.0)?
+      if h == 0.0 {
+        return Ok(adjusted)
+      }
+      let hsv = color.channels(adjusted, color.HSV)?
+      let mut values = hsv.data
+      for i in 0..<(values.len() / 3) { values[3 * i] = values[3 * i] + h }
+      return color.rgb(color.Channels { data: values, ..hsv })
+    },
+    Noise(sd, seed) => {
+      if !(sd >= 0.0 && sd.is_finite()) {
+        return Err("invalid noise deviation")
+      }
+      if sd == 0.0 {
+        return Ok(image)
+      }
+      let noise = rng.normal(seed, pixels.len(), 0.0, sd)?
+      for i in 0..<pixels.len() {
+        let v = pixels[i].to_f64() + 255.0 * noise[i]
+        pixels[i] = v.max(0.0).min(255.0).round().to_int().unwrap()
+      }
+    },
+    Erase(x, y, w, h, fill) => {
+      if x < 0 || y < 0 || w <= 0 || h <= 0 || w > image.width || h > image.height || x > image.width - w || y > image.height - h || fill < 0 || fill > 255 {
+        return Err("invalid erase rectangle")
+      }
+      for j in y..<(y + h) {
+        for i in x..<(x + w) {
+          for c in 0..<3 { pixels[3 * (j * image.width + i) + c] = fill }
+        }
+      }
+    },
+    AutoContrast => return edit.autocontrast(image),
+    Invert => {
+      for i in 0..<pixels.len() { pixels[i] = 255 - pixels[i] }
+    },
+    Posterize(bits) => {
+      if bits < 1 || bits > 8 {
+        return Err("invalid bit depth")
+      }
+      let stride = 2.0.pow((8 - bits).to_f64()).to_int().unwrap()
+      for i in 0..<pixels.len() { pixels[i] = (pixels[i] / stride) * stride }
+    },
+    Solarize(level) => {
+      if level < 0 || level > 256 {
+        return Err("invalid solarization threshold")
+      }
+      for i in 0..<pixels.len() { if pixels[i] >= level { pixels[i] = 255 - pixels[i] } }
+    },
+    _ => return Err("expected photometric operation"),
+  }
+  im.rgb(image.width, image.height, pixels)
+}
+
+/// Replay the same geometry and photometric draws on another same-sized sample.
+pub fn replay(src: gt.Sample, recipe: Plan) -> Result[gt.Sample, String] {
+  if recipe.width != src.image.width || recipe.height != src.image.height {
+    return Err("plan dimensions differ")
+  }
+  let mut out = gt.sample(src.image, src.mask, src.boxes, src.points)?
+  for action in recipe.actions {
+    out = match action {
+      Crop(x, y, w, h, cw, ch) => gt.crop_resize(out, x, y, w, h, cw, ch)?,
+      Spatial(t) => gt.affine(out, t, 0)?,
+      _ => gt.Sample { image: photo(out.image, action)?, ..out },
+    }
+  }
+  Ok(out)
+}
+
+pub fn apply(src: gt.Sample, ops: Array[Op], seed: Int) -> Result[gt.Sample, String] {
+  replay(src, plan(src.image.width, src.image.height, ops, seed)?)
+}

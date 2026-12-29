@@ -1,0 +1,137 @@
+import gazo.datasets as data
+import gazo.mix as mix
+import gazo.augment as aug
+import gazo as g
+import gazo.targets as gt
+import gazo.transform as geo
+
+fn fixture() -> Result[gt.Sample, String] {
+  let mask = g.Mask.new(4, 2, [true, true, false, false, true, true, false, false])?
+  let mut pixels: Array[Int] = []
+  for v in mask.data { pixels = pixels.push(if v { 255 } else { 0 }).push(0).push(0) }
+  let boxes = [gt.Box { id: 7, left: 0.0, top: 0.0, right: 2.0, bottom: 2.0 }, gt.Box { id: 9, left: 3.0, top: 0.0, right: 4.0, bottom: 1.0 }]
+  let points = [gt.Keypoint { id: 1, x: 1.0, y: 1.0, visible: true }, gt.Keypoint { id: 2, x: 3.0, y: 0.0, visible: true }]
+  gt.sample(g.rgb(4, 2, pixels)?, Some(mask), boxes, points)
+}
+
+@test fn spatial() -> Result[Unit, String] {
+  let p = fixture()?
+  let q = gt.crop_resize(p, 1, 0, 2, 2, 4, 4)?
+  assert q.boxes.len() == 1 && q.boxes[0].id == 7 && q.boxes[0].left == 0.0 && q.boxes[0].right == 2.0
+  assert q.points[0].x == 0.5 && q.points[0].y == 2.5 && !q.points[1].visible
+  assert q.mask.unwrap().data[1] && !q.mask.unwrap().data[2]
+  let r = gt.affine(p, geo.translation(-2.0, 0.0)?, 0)?
+  assert r.boxes.len() == 1 && r.boxes[0].id == 9 && !r.points[0].visible
+  assert r.mask.unwrap().data == Array.filled(8, false)
+  assert gt.crop_resize(p, 3, 0, 2, 1, 1, 1).is_err()
+  Ok(())
+}
+
+@test fn replay_pipeline() -> Result[Unit, String] {
+  let p = fixture()?
+  let ops = [aug.RandomHorizontalFlip(1.0), aug.RandomApply(0.0, [aug.RandomVerticalFlip(1.0)]), aug.RandomChoice([aug.RandomCrop(4, 2)])]
+  let q = aug.apply(p, ops, 2)?
+  assert q.image == g.flip_horizontal(p.image)?
+  assert q.mask.unwrap().data == [false, false, true, true, false, false, true, true]
+  assert q.boxes[0].left == 2.0 && q.boxes[0].right == 4.0 && q.points[0].x == 2.0
+  let window = aug.Window { min_area: 0.5, max_area: 1.0, min_ratio: 0.8, max_ratio: 1.5 }
+  let pipeline = [aug.RandomResizedCrop(8, 6, window), aug.RandomRotation(20.0), aug.ColorJitter(0.2, 0.1, 0.2, 0.1), aug.GaussianNoise(0.04), aug.RandAugment(3, 10)]
+  let plan = aug.plan(4, 2, pipeline, 100)?
+  let a = aug.replay(p, plan)?
+  assert a == aug.apply(p, pipeline, 100)?
+  assert a.image.width == 8 && a.mask.unwrap().height == 6
+  assert a.image != aug.apply(p, pipeline, 101)?.image
+  assert aug.replay(a, plan).is_err()
+  Ok(())
+}
+
+@test fn pixel_only() -> Result[Unit, String] {
+  let p = fixture()?
+  let window = aug.Window { min_area: 0.5, max_area: 0.5, min_ratio: 1.0, max_ratio: 1.0 }
+  let ops = [aug.RandomErasing(1.0, window, 127), aug.ColorJitter(0.2, 0.1, 0.2, 0.1), aug.GaussianNoise(0.1)]
+  let q = aug.apply(p, ops, 102)?
+  assert p.mask == q.mask && p.points == q.points && p.boxes == q.boxes && q.image != p.image
+  let r = aug.apply(p, [aug.RandomErasing(1.0, window, 127)], 2)?
+  let mut count = 0
+  for v in r.image.pixels { if v == 127 { count += 1 } }
+  assert count == 12
+  assert aug.plan(4, 2, [aug.RandomChoice([])], 1).is_err()
+  assert aug.plan(4, 2, [aug.RandomApply(0.0, [aug.GaussianNoise(-1.0)])], 1).is_err()
+  Ok(())
+}
+
+@test fn mixing() -> Result[Unit, String] {
+  let a = mix.labeled(g.rgb(5, 4, Array.filled(60, 0))?, 0, 2)?
+  let b = mix.labeled(g.rgb(5, 4, Array.filled(60, 200))?, 1, 2)?
+  let blend = mix.mixup(a, b, 0.25)?
+  assert blend.example.image.pixels == Array.filled(60, 150)
+  assert blend.example.target == [0.25, 0.75]
+  for seed in 0..<10 {
+    let cut = mix.cutmix(a, b, 0.4, seed)?
+    let rect = cut.patch.unwrap()
+    let mut changed = 0
+    for i in 0..<20 {
+      let expected = i % 5 >= rect.x && i % 5 < rect.x + rect.width && i / 5 >= rect.y && i / 5 < rect.y + rect.height
+      assert (cut.example.image.pixels[3 * i] == 200) == expected
+      if expected { changed += 1 }
+    }
+    assert (cut.example.target[1] - changed.to_f64() / 20.0).abs() < 1e-12
+  }
+  let mixed = mix.batch([a, b], mix.MixUp, 0.3, 42)?
+  assert mixed == mix.batch([a, b], mix.MixUp, 0.3, 42)?
+  assert mixed[0].example.target[1] > 0.0
+  assert mix.mixup(a, b, 1.2).is_err() && mix.beta(0.0, 3).is_err()
+  Ok(())
+}
+
+@test fn folder_and_batch() -> Result[Unit, String] {
+  let ds = data.from_paths("train", ["z/b.png", "a/sub/x.JPG", "z/a.bmp", "index.txt", "unlabeled.jpg"])?
+  assert ds.classes == ["a", "z"] && ds.items[0].label == 0 && ds.items[1].file == "train/z/a.bmp"
+  assert data.from_paths("train", ["../outside.png"]).is_err()
+  let a = data.batches(5, 2, true, false, 42)?
+  let b = data.batches(5, 4, true, true, 42)?
+  assert a.len() == 3 && a[2].len() == 1 && b.len() == 1
+  assert a[0][0] == b[0][0] && a[1][1] == b[0][3]
+  let ordered = data.batches(5, 5, false, false, 42)?[0]
+  for group in a {
+    for draw in group {
+      assert ordered[draw.index] == draw
+    }
+  }
+  let image = fixture()?.image
+  let x = mix.labeled(image, 0, 2)?
+  let y = mix.labeled(image, 1, 2)?
+  let mixed = mix.mixup(x, y, 0.25)?
+  let batch = data.collate([x, mixed.example], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+  assert batch.inputs.shape == [2, 3, 2, 4] && batch.targets == [[1.0, 0.0], [0.25, 0.75]]
+  Ok(())
+}
+
+@test fn random_affine() -> Result[Unit, String] {
+  let p = fixture()?
+  let cfg = aug.Affine { degrees: 0.0, translate_x: 0.0, translate_y: 0.0, min_scale: 1.0, max_scale: 1.0, shear: 0.0 }
+  assert aug.apply(p, [aug.RandomAffine(cfg)], 42)? == p
+  let ops = [aug.RandomAffine(aug.Affine { degrees: 60.0, shear: 12.0, translate_x: 0.2, ..cfg })]
+  for seed in 0..<16 {
+    let q = aug.apply(p, ops, seed)?
+    let mask = q.mask.unwrap()
+    for i in 0..<8 {
+      if mask.data[i] {
+        let x = (i % 4).to_f64() + 0.5
+        let y = (i / 4).to_f64() + 0.5
+        let box = q.boxes[0]
+        assert box.id == 7 && x >= box.left && x <= box.right && y >= box.top && y <= box.bottom
+        assert q.image.pixels[3 * i] > 0
+      }
+    }
+  }
+  Ok(())
+}
+
+@test fn class_order() -> Result[Unit, String] {
+  let ds = data.from_paths("root", ["a-b/i.png", "a/k.jpg", "a/j.png"])?
+  assert ds.classes == ["a", "a-b"] && ds.items[2].label == 1
+  assert data.from_paths("root", ["a/1.jpg", "a/1.jpg"]).is_err()
+  assert data.batches(0, 4, true, false, 42)?.is_empty()
+  Ok(())
+}

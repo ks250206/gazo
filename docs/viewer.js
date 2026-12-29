@@ -161,3 +161,52 @@ function alignmentDemo() {
   show(0)
 }
 alignmentDemo()
+
+// All coordinates, RGB values and mask pixels are produced by gazo.
+function augmentationDemo() {
+  const root = document.querySelector('#augmentation')
+  const ctx = root.querySelector('canvas').getContext('2d')
+  const buttons = root.querySelectorAll('button')
+  const tmp = document.createElement('canvas')
+  tmp.width = 64
+  tmp.height = 48
+  const pixels = tmp.getContext('2d')
+  ctx.imageSmoothingEnabled = false
+  ctx.scale(8, 8)
+  function panel(frame, offset, binary) {
+    const raw = atob(binary ? frame.mask : frame.rgb)
+    const image = pixels.createImageData(64,48)
+    for (let i = 0; i < 64*48; i++) {
+      const rgb = binary ? (raw.charCodeAt(i) ? palette[1] : [13,26,42]) :
+        [0,1,2].map(c => raw.charCodeAt(3*i+c))
+      image.data.set([...rgb,255], i*4)
+    }
+    pixels.putImageData(image,0,0)
+    ctx.save()
+    ctx.translate(offset,0)
+    ctx.drawImage(tmp,0,0)
+    ctx.strokeStyle = '#fff'
+    ctx.lineWidth = 0.48
+    for (const [l,t,r,b] of frame.boxes) ctx.strokeRect(l,t,r-l,b-t)
+    ctx.fillStyle = '#101625'
+    for (const [x,y] of frame.points) {
+      ctx.beginPath()
+      ctx.arc(x+0.5,y+0.5,1.35,0,Math.PI*2)
+      ctx.fill()
+      ctx.stroke()
+    }
+    ctx.restore()
+  }
+  function show(i) {
+    const mask = i === 3
+    const frame = gallery.augmentation[mask ? 2 : i+1]
+    panel(gallery.augmentation[0], 0, mask)
+    panel(frame, 68, mask)
+    root.querySelector('figcaption').textContent = mask ?
+      'seed 42　緑は前景の二値マスク' : '白枠は物体の範囲、丸印はキーポイント'
+    buttons.forEach((b,j) => b.setAttribute('aria-pressed',i===j))
+  }
+  buttons.forEach((b,i) => b.addEventListener('click',()=>show(i)))
+  show(1)
+}
+augmentationDemo()

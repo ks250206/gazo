@@ -1,0 +1,146 @@
+import std.image as im
+import std.random as rng
+
+pub struct Example { pub image: im.Image, pub target: Array[F64] }
+pub struct Patch { pub x: Int, pub y: Int, pub width: Int, pub height: Int }
+pub struct Mixed { pub example: Example, pub weight: F64, pub patch: Option[Patch] }
+pub enum Method { MixUp, CutMix }
+
+pub fn labeled(image: im.Image, label: Int, classes: Int) -> Result[Example, String] {
+  if classes < 1 || classes > 1048576 || label < 0 || label >= classes {
+    return Err("invalid class")
+  }
+  let mut target = Array.filled(classes, 0.0)
+  target[label] = 1.0
+  Ok(Example { image, target })
+}
+
+fn validate(a: Example, b: Example, weight: F64) -> Result[Unit, String] {
+  if !(weight >= 0.0 && weight <= 1.0) || a.image.width != b.image.width || a.image.height != b.image.height || a.target.len() != b.target.len() || a.target.is_empty() {
+    return Err("expected matching examples and a weight in [0,1]")
+  }
+  for example in [a, b] {
+    let p = example.image
+    if p.format != im.PixelFormat.Rgb8 {
+      return Err("expected RGB8")
+    }
+    im.rgb(p.width, p.height, p.pixels)?
+    let mut total = 0.0
+    for v in example.target {
+      if !(v >= 0.0 && v <= 1.0) {
+        return Err("invalid label probability")
+      }
+      total += v
+    }
+    if (total - 1.0).abs() > 1e-6 {
+      return Err("expected probabilities summing to one")
+    }
+  }
+  Ok(())
+}
+fn result(a: Example, b: Example, pixels: Array[Int], weight: F64, patch: Option[Patch]) -> Result[Mixed, String] {
+  let image = im.rgb(a.image.width, a.image.height, pixels)?
+  let mut target: Array[F64] = []
+  for i in 0..<a.target.len() {
+    target = target.push(weight * a.target[i] + (1.0 - weight) * b.target[i])
+  }
+  Ok(Mixed { example: Example { image, target }, weight, patch })
+}
+
+/// Explicit weight of the first image. RGB channels are rounded once.
+pub fn mixup(a: Example, b: Example, weight: F64) -> Result[Mixed, String] {
+  validate(a, b, weight)?
+  let mut pixels: Array[Int] = []
+  for i in 0..<a.image.pixels.len() {
+    let v = weight * a.image.pixels[i].to_f64() + (1.0 - weight) * b.image.pixels[i].to_f64()
+    pixels = pixels.push(v.round().to_int().unwrap())
+  }
+  result(a, b, pixels, weight, None)
+}
+
+/// Draw a patch center uniformly and recompute label weights after clipping.
+pub fn cutmix(a: Example, b: Example, weight: F64, seed: Int) -> Result[Mixed, String] {
+  validate(a, b, weight)?
+  let w = a.image.width
+  let h = a.image.height
+  let side = (1.0 - weight).sqrt()
+  let cw = (side * w.to_f64()).round().to_int().unwrap()
+  let ch = (side * h.to_f64()).round().to_int().unwrap()
+  let (x, next) = rng.rng(seed).next_int(0, w)?
+  let y = next.next_int(0, h)?.0
+  let left = (x - cw / 2).max(0)
+  let top = (y - ch / 2).max(0)
+  let right = (x - cw / 2 + cw).min(w)
+  let bottom = (y - ch / 2 + ch).min(h)
+  let mut pixels = a.image.pixels
+  for j in top..<bottom {
+    for i in left..<right {
+      for c in 0..<3 {
+        let k = (j * w + i) * 3 + c
+        pixels[k] = b.image.pixels[k]
+      }
+    }
+  }
+  let rect = Patch { x: left, y: top, width: right - left, height: bottom - top }
+  let retained = 1.0 - (rect.width * rect.height).to_f64() / (w * h).to_f64()
+  result(a, b, pixels, retained, Some(rect))
+}
+
+// Marsaglia-Tsang gamma sampling in log space, with shape boosting for alpha<1.
+fn log_gamma_draw(alpha: F64, seed: Int) -> Result[F64, String] {
+  let shape = if alpha < 1.0 { alpha + 1.0 } else { alpha }
+  let d = shape - 1.0 / 3.0
+  let c = 1.0 / (9.0 * d).sqrt()
+  let mut stream = rng.rng(seed)
+  for attempt in 0..<128 {
+    let (z, after) = stream.next_normal(0.0, 1.0)?
+    let (u, next) = after.next_f64()
+    stream = next
+    let x = 1.0 + c * z
+    if x <= 0.0 { continue }
+    let v = x * x * x
+    if u.max(1e-300).ln() < 0.5 * z * z + d * (1.0 - v + v.ln()) {
+      let boost = if alpha < 1.0 { next.next_f64().0.max(1e-300).ln() / alpha } else { 0.0 }
+      return Ok(d.ln() + v.ln() + boost)
+    }
+  }
+  Err("gamma sampler did not converge")
+}
+
+pub fn beta(alpha: F64, seed: Int) -> Result[F64, String] {
+  if !(alpha >= 1e-6 && alpha <= 1e6) {
+    return Err("alpha outside [1e-6,1e6]")
+  }
+  let (one, next) = rng.rng(seed).next_u64()
+  let a = log_gamma_draw(alpha, one)?
+  let b = log_gamma_draw(alpha, next.next_u64().0)?
+  let e = (-(a - b).abs()).exp()
+  Ok(if a >= b { 1.0 / (1.0 + e) } else { e / (1.0 + e) })
+}
+
+/// Shuffle into a cycle so an example is never paired with itself.
+pub fn batch(items: Array[Example], method: Method, alpha: F64, seed: Int) -> Result[Array[Mixed], String] {
+  if items.len() < 2 {
+    return Err("need two or more examples")
+  }
+  let (order_seed, next) = rng.rng(seed).next_u64()
+  let order = rng.sample_indices(order_seed, items.len(), items.len())?
+  let mut partner = Array.filled(items.len(), 0)
+  for i in 0..<order.len() { partner[order[i]] = order[(i + 1) % order.len()] }
+  let mut random = next
+  let mut out: Array[Mixed] = []
+  for i in 0..<items.len() {
+    let (draw, after) = random.next_u64()
+    let (patch, rest) = after.next_u64()
+    random = rest
+    let weight = beta(alpha, draw)?
+    let a = items[i]
+    let b = items[partner[i]]
+    let mixed = match method {
+      MixUp => mixup(a, b, weight)?,
+      CutMix => cutmix(a, b, weight, patch)?,
+    }
+    out = out.push(mixed)
+  }
+  Ok(out)
+}

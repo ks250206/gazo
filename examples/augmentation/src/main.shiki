@@ -1,0 +1,48 @@
+import gazo as g
+import gazo.targets as gt
+import gazo.augment as aug
+
+// Two objects on a 64 x 48 grid. Both belong to the foreground mask.
+fn scene() -> Result[gt.Sample, String] {
+  let mut pixels: Array[Int] = []
+  let mut flags: Array[Bool] = []
+  for y in 0..<48 {
+    for x in 0..<64 {
+      let sun = (x - 46) * (x - 46) + (y - 14) * (y - 14) <= 49
+      let arrow = (x >= 8 && x < 25 && y >= 24 && y < 33) || (x >= 25 && x <= 37 && (y - 28).abs() <= 37 - x)
+      flags = flags.push(sun || arrow)
+      let rgb = if sun { [255, 166, 58] } else if arrow {
+        if y < 29 { [88, 231, 184] } else { [28, 183, 157] }
+      } else if x % 8 == 0 || y % 8 == 0 { [31, 63, 83] } else { [19, 43, 64] }
+      pixels = pixels.push(rgb[0]).push(rgb[1]).push(rgb[2])
+    }
+  }
+  let boxes = [gt.Box { id: 1, left: 8.0, top: 16.0, right: 38.0, bottom: 41.0 }, gt.Box { id: 2, left: 39.0, top: 7.0, right: 54.0, bottom: 22.0 }]
+  let points = [gt.Keypoint { id: 1, x: 25.0, y: 28.0, visible: true }, gt.Keypoint { id: 2, x: 46.0, y: 14.0, visible: true }]
+  gt.sample(g.rgb(64, 48, pixels)?, Some(g.Mask.new(64, 48, flags)?), boxes, points)
+}
+
+fn emit(p: gt.Sample) -> Unit effects { Console } {
+  println(p.image.pixels)
+  println(p.mask.unwrap().data)
+  let mut boxes: Array[Array[F64]] = []
+  for b in p.boxes { boxes = boxes.push([b.left, b.top, b.right, b.bottom]) }
+  let mut points: Array[Array[F64]] = []
+  for q in p.points { if q.visible { points = points.push([q.x, q.y]) } }
+  println(boxes)
+  println(points)
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let src = scene()?
+  let affine = aug.Affine { degrees: 32.0, translate_x: 0.07, translate_y: 0.05, min_scale: 0.85, max_scale: 1.1, shear: 8.0 }
+  let ops = [aug.RandomHorizontalFlip(0.5), aug.RandomAffine(affine), aug.ColorJitter(0.12, 0.10, 0.2, 0.08)]
+  emit(src)
+  for seed in [7, 42, 123] {
+    let plan = aug.plan(64, 48, ops, seed)?
+    let out = aug.replay(src, plan)?
+    assert out == aug.apply(src, ops, seed)?
+    emit(out)
+  }
+  Ok(())
+}

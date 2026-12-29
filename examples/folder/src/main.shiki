@@ -1,0 +1,20 @@
+import gazo.datasets as data
+import gazo.mix as mix
+import gazo.augment as aug
+
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  let ds = await data.image_folder("images", 100)?
+  assert ds.classes == ["bars", "dots"] && ds.items.len() == 4
+  let draws = data.batches(ds.items.len(), 4, true, false, 42)?[0]
+  let items = await data.load(ds, draws, [aug.RandomHorizontalFlip(0.5)])?
+  let mut examples: Array[mix.Example] = []
+  for item in mix.batch(items, mix.CutMix, 1.0, 42)? {
+    examples = examples.push(item.example)
+  }
+  let batch = data.collate(examples, [0.5, 0.5, 0.5], [0.5, 0.5, 0.5])?
+  assert batch.inputs.shape == [4, 3, 8, 8] && batch.targets.len() == 4
+  println(ds.classes)
+  println(batch.inputs.shape)
+  println(batch.targets)
+  Ok(())
+}

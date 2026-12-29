@@ -1,0 +1,129 @@
+import std.fs
+import std.path
+import std.image as im
+import std.nn
+import std.random as rng
+import io as codec
+import augment as aug
+import targets as gt
+import mix
+import transforms
+
+pub struct Item { pub file: String, pub label: Int }
+pub struct Dataset { pub classes: Array[String], pub items: Array[Item] }
+pub struct Draw { pub index: Int, pub seed: Int }
+pub struct Batch { pub inputs: nn.Batch, pub targets: Array[Array[F64]] }
+
+fn supported(file: String) -> Bool {
+  let ext = path.extension(file).unwrap_or("").to_lower()
+  ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "bmp" || ext == "tif" || ext == "tiff"
+}
+
+/// Build a deterministic classification index from relative class/file paths.
+pub fn from_paths(root: String, files: Array[String]) -> Result[Dataset, String] {
+  let mut names: Array[String] = []
+  let mut items: Array[Item] = []
+  let mut last = ""
+  for file in files.sort_by_key(fn(f: String) { (path.components(f).get(0).unwrap_or(""), f) }) {
+    if path.is_absolute(file) || path.normalize(file) != file {
+      return Err("expected normalized relative paths")
+    }
+    let parts = path.components(file)
+    if parts.len() < 2 || !supported(file) { continue }
+    if parts[0] == ".." || parts[0] == "." {
+      return Err("invalid relative class path")
+    }
+    if file == last {
+      return Err("duplicate file")
+    }
+    last = file
+    if names.is_empty() || names[names.len() - 1] != parts[0] { names = names.push(parts[0]) }
+    items = items.push(Item { file: path.join(root, file), label: names.len() - 1 })
+  }
+  if items.is_empty() {
+    return Err("no labeled images")
+  }
+  Ok(Dataset { classes: names, items })
+}
+
+/// Index file names only. Decoding is deferred until load().
+pub async fn image_folder(root: String, max_entries: Int) -> Result[Dataset, String] effects { Async, FileSystem } {
+  let entries = await fs.walk(root, max_entries)?
+  let mut relative: Array[String] = []
+  for file in entries {
+    if supported(file) && await fs.is_file(file)? {
+      relative = relative.push(path.strip_prefix(file, root).ok_or("file outside dataset")?)
+    }
+  }
+  from_paths(root, relative)
+}
+
+/// Seed per index before shuffling, independent of batch boundaries.
+pub fn batches(size: Int, batch_size: Int, shuffle: Bool, drop_last: Bool, seed: Int) -> Result[Array[Array[Draw]], String] {
+  if size < 0 || size > 16777216 || batch_size < 1 {
+    return Err("invalid batch dimensions")
+  }
+  let (order_seed, next) = rng.rng(seed).next_u64()
+  let order = if shuffle { rng.sample_indices(order_seed, size, size)? } else { (0..<size).map(fn(i: Int) { i }).collect() }
+  let mut stream = next
+  let mut seeds: Array[Int] = []
+  for i in 0..<size {
+    let (draw, rest) = stream.next_u64()
+    seeds = seeds.push(draw)
+    stream = rest
+  }
+  let mut result: Array[Array[Draw]] = []
+  let mut group: Array[Draw] = []
+  for index in order {
+    group = group.push(Draw { index, seed: seeds[index] })
+    if group.len() == batch_size {
+      result = result.push(group)
+      group = []
+    }
+  }
+  if !drop_last && !group.is_empty() { result = result.push(group) }
+  Ok(result)
+}
+
+pub async fn load(ds: Dataset, draws: Array[Draw], ops: Array[aug.Op]) -> Result[Array[mix.Example], String] effects { Async, FileSystem } {
+  let mut examples: Array[mix.Example] = []
+  for draw in draws {
+    if draw.index < 0 || draw.index >= ds.items.len() {
+      return Err("dataset index out of range")
+    }
+    let item = ds.items[draw.index]
+    let bytes = await fs.read_bytes(item.file)?
+    let image = codec.decode(bytes).map_err(fn(e: String) { item.file + ": " + e })?
+    let input = gt.plain(image).map_err(fn(e: String) { item.file + ": " + e })?
+    let out = aug.apply(input, ops, draw.seed)?
+    examples = examples.push(mix.labeled(out.image, item.label, ds.classes.len())?)
+  }
+  Ok(examples)
+}
+
+/// Preserve soft labels after mixing. Normalize channels only after augmentation.
+pub fn collate(items: Array[mix.Example], mean: Array[F64], stddev: Array[F64]) -> Result[Batch, String] {
+  if items.is_empty() {
+    return Err("empty batch")
+  }
+  let mut images: Array[im.Image] = []
+  let mut targets: Array[Array[F64]] = []
+  for item in items {
+    if item.target.len() != items[0].target.len() {
+      return Err("class count differs")
+    }
+    let mut total = 0.0
+    for v in item.target {
+      if !(v >= 0.0 && v <= 1.0) {
+        return Err("invalid probability")
+      }
+      total += v
+    }
+    if (total - 1.0).abs() > 1e-6 {
+      return Err("invalid target sum")
+    }
+    images = images.push(item.image)
+    targets = targets.push(item.target)
+  }
+  Ok(Batch { inputs: transforms.normalize(images, mean, stddev)?, targets })
+}

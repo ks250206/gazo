@@ -1,0 +1,142 @@
+import std.image as im
+import raster.{Mask}
+import transform as geo
+import edit
+
+/// Boxes use pixel edges [left,right) x [top,bottom); keypoints use pixel centers.
+pub struct Box { pub id: Int, pub left: F64, pub top: F64, pub right: F64, pub bottom: F64 }
+pub struct Keypoint { pub id: Int, pub x: F64, pub y: F64, pub visible: Bool }
+pub struct Sample {
+  pub image: im.Image, pub mask: Option[Mask], pub boxes: Array[Box], pub points: Array[Keypoint],
+}
+
+pub fn sample(image: im.Image, mask: Option[Mask], boxes: Array[Box], points: Array[Keypoint]) -> Result[Sample, String] {
+  if image.format != im.PixelFormat.Rgb8 {
+    return Err("expected RGB8")
+  }
+  let checked = im.rgb(image.width, image.height, image.pixels)?
+  if let Some(m) = mask {
+    if m.width != checked.width || m.height != checked.height {
+      return Err("mask dimensions differ")
+    }
+  }
+  for b in boxes {
+    if !(0.0 <= b.left && b.left < b.right && b.right <= image.width.to_f64() && 0.0 <= b.top && b.top < b.bottom && b.bottom <= image.height.to_f64()) {
+      return Err("invalid half-open box")
+    }
+  }
+  for p in points {
+    if !p.x.is_finite() || !p.y.is_finite() || (p.visible && !inside(p.x, p.y, image.width, image.height)) {
+      return Err("invalid point")
+    }
+  }
+  Ok(Sample { image, mask, boxes, points })
+}
+pub fn plain(image: im.Image) -> Result[Sample, String] { sample(image, None, [], []) }
+
+fn inside(x: F64, y: F64, w: Int, h: Int) -> Bool {
+  x >= -0.5 && x < w.to_f64() - 0.5 && y >= -0.5 && y < h.to_f64() - 0.5
+}
+
+// Clip transformed quadrilaterals before taking their axis-aligned bounds.
+// Otherwise a rotated box near a corner can leave a phantom detection.
+fn clip(vertices: Array[(F64, F64)], axis: Int, edge: F64, lower: Bool) -> Array[(F64, F64)] {
+  if vertices.is_empty() {
+    return []
+  }
+  let mut prev = vertices[vertices.len() - 1]
+  let mut result: Array[(F64, F64)] = []
+  for cur in vertices {
+    let a = if axis == 0 { prev.0 - edge } else { prev.1 - edge }
+    let b = if axis == 0 { cur.0 - edge } else { cur.1 - edge }
+    let was = if lower { a >= 0.0 } else { a <= 0.0 }
+    let now = if lower { b >= 0.0 } else { b <= 0.0 }
+    if was != now {
+      let u = a / (a - b)
+      result = result.push((prev.0 + u * (cur.0 - prev.0), prev.1 + u * (cur.1 - prev.1)))
+    }
+    if now { result = result.push(cur) }
+    prev = cur
+  }
+  result
+}
+fn bounds(b: Box, t: geo.Matrix, w: F64, h: F64) -> Result[Option[Box], String] {
+  let mut poly: Array[(F64, F64)] = []
+  for pt in [(b.left, b.top), (b.right, b.top), (b.right, b.bottom), (b.left, b.bottom)] {
+    let (x, y) = geo.project(t, pt.0 - 0.5, pt.1 - 0.5)?
+    poly = poly.push((x + 0.5, y + 0.5))
+  }
+  poly = clip(clip(poly, 0, 0.0, true), 0, w, false)
+  poly = clip(clip(poly, 1, 0.0, true), 1, h, false)
+  if poly.len() < 3 {
+    return Ok(None)
+  }
+  let mut left = w
+  let mut top = h
+  let mut right = 0.0
+  let mut bottom = 0.0
+  let mut area = 0.0
+  let mut last = poly[poly.len() - 1]
+  for v in poly {
+    left = left.min(v.0)
+    right = right.max(v.0)
+    top = top.min(v.1)
+    bottom = bottom.max(v.1)
+    area += last.0 * v.1 - last.1 * v.0
+    last = v
+  }
+  if area.abs() < 1e-10 {
+    return Ok(None)
+  }
+  Ok(Some(Box { id: b.id, left: left.max(0.0), top: top.max(0.0), right: right.min(w), bottom: bottom.min(h) }))
+}
+
+fn annotations(src: Sample, out: im.Image, t: geo.Matrix, coords: geo.Maps) -> Result[Sample, String] {
+  let mut boxes: Array[Box] = []
+  for b in src.boxes {
+    if let Some(box) = bounds(b, t, out.width.to_f64(), out.height.to_f64())? { boxes = boxes.push(box) }
+  }
+  let mut points: Array[Keypoint] = []
+  for p in src.points {
+    let (x, y) = geo.project(t, p.x, p.y)?
+    points = points.push(Keypoint { id: p.id, x, y, visible: p.visible && inside(x, y, out.width, out.height) })
+  }
+  let mask = match src.mask {
+    None => None,
+    Some(m) => {
+      let mut data: Array[Bool] = []
+      for i in 0..<coords.x.data.len() {
+        let x = coords.x.data[i]
+        let y = coords.y.data[i]
+        let flag = inside(x, y, m.width, m.height) && m.data[(y + 0.5).floor().to_int().unwrap() * m.width + (x + 0.5).floor().to_int().unwrap()]
+        data = data.push(flag)
+      }
+      Some(Mask.new(out.width, out.height, data)?)
+    },
+  }
+  Ok(Sample { image: out, mask, boxes, points })
+}
+
+pub fn affine(src: Sample, t: geo.Matrix, fill: Int) -> Result[Sample, String] {
+  if t.data[6] != 0.0 || t.data[7] != 0.0 {
+    return Err("expected affine matrix")
+  }
+  let valid = sample(src.image, src.mask, src.boxes, src.points)?
+  let coords = geo.maps(t, valid.image.width, valid.image.height)?
+  let out = edit.remap(valid.image, coords, edit.Bilinear, edit.Constant(fill))?
+  annotations(valid, out, t, coords)
+}
+
+/// Crop first to prevent interpolation from leaking pixels outside the crop.
+pub fn crop_resize(src: Sample, x: Int, y: Int, w: Int, h: Int, width: Int, height: Int) -> Result[Sample, String] {
+  if x < 0 || y < 0 || w <= 0 || h <= 0 || w > src.image.width || h > src.image.height || x > src.image.width - w || y > src.image.height - h || width <= 0 || height <= 0 || width > 715827882 / height {
+    return Err("invalid crop or output size")
+  }
+  let valid = sample(src.image, src.mask, src.boxes, src.points)?
+  let patch = im.crop(valid.image, x, y, w, h)?
+  let out = if w == width && h == height { patch } else { edit.resample(patch, width, height, edit.Bilinear)? }
+  let sx = width.to_f64() / w.to_f64()
+  let sy = height.to_f64() / h.to_f64()
+  let t = geo.matrix([sx, 0.0, (0.5 - x.to_f64()) * sx - 0.5, 0.0, sy, (0.5 - y.to_f64()) * sy - 0.5, 0.0, 0.0, 1.0])?
+  annotations(valid, out, t, geo.maps(t, width, height)?)
+}

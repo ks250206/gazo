@@ -1,6 +1,6 @@
-# gazo（画像） v0.7.0
+# gazo（画像） v0.8.0
 
-[日本語ガイド・デモ・API 検索](https://ks250206.github.io/gazo/) · [位置合わせ・特徴点マッチング](examples/matching/src/main.shiki) · [形状計測](examples/vision/src/main.shiki) · [接触した円の分離](examples/particles/src/main.shiki) · [テスト](tests)
+[日本語ガイド・デモ・API 検索](https://ks250206.github.io/gazo/) · [データ拡張](examples/augmentation/src/main.shiki) · [分類用バッチ](examples/folder/src/main.shiki) · [位置合わせ・特徴点マッチング](examples/matching/src/main.shiki) · [形状計測](examples/vision/src/main.shiki) · [接触した円の分離](examples/particles/src/main.shiki) · [テスト](tests)
 
 Image processing, feature matching, registration, quantitative measurements and paired training transforms for Shiki.
 
@@ -33,6 +33,59 @@ fn analyze(bytes: Array[Int]) -> Result[Array[measure.Region], String] {
   measure.regions(labels, 2.0, 2.0)
 }
 ```
+
+## 同じデータ拡張を画像と注釈に適用する
+
+[デモ](https://ks250206.github.io/gazo/#augmentation)では、同じ矢印と円を3通りに変換します。[実行例](examples/augmentation/src/main.shiki)の `scene` で画像、マスク、枠、点を組み立てています。
+
+```shiki
+import gazo.augment as aug
+import gazo.targets as gt
+
+fn train(src: gt.Sample) -> Result[gt.Sample, String] {
+  let window = aug.Window { min_area: 0.6, max_area: 1.0, min_ratio: 0.8, max_ratio: 1.25 }
+  let ops = [
+    aug.RandomResizedCrop(128, 128, window),
+    aug.RandomHorizontalFlip(0.5),
+    aug.RandomRotation(15.0),
+    aug.ColorJitter(0.2, 0.1, 0.1, 0.05),
+    aug.RandomApply(0.3, [aug.GaussianNoise(0.02)]),
+  ]
+  aug.apply(src, ops, 42)
+}
+```
+
+- 入力は `gt.plain(image)?` または `gt.sample(image, Some(mask), boxes, points)?` です。RGB8 は双一次補間、同じ大きさの二値マスクは最近傍補間で変換します。アフィン変換で生じる余白は黒、マスクは偽です。
+- `Box` は画素の境界を使います。画像全体なら左上が (0, 0)、右下が (幅, 高さ) の半開区間です。各操作で変換した四隅を結ぶ多角形を画像内に切り詰め、軸に平行な外接枠を返します。面積がなくなった枠は除き、残った枠の `id` を保ちます。
+- `Keypoint` は左上画素の中心が (0, 0) です。画面外に出た点は順序と `id` を保ち、以後 `visible = false` になります。左右反転時も点の意味や番号は入れ替えません。
+- `aug.plan(width, height, ops, seed)?` で抽選した内容を `aug.replay(src, plan)?` で同じ寸法の別画像にも適用できます。色、ノイズ、部分消去は画像だけに作用します。消去後も教師データは保持します。
+
+| 操作 | 引数と抽選方法 |
+| --- | --- |
+| `RandomCrop(w, h)` / `RandomResizedCrop(w, h, window)` | 前者は指定サイズで切り抜き、後者は切り抜いてから指定サイズに拡縮 |
+| `RandomHorizontalFlip(p)` / `RandomVerticalFlip(p)` | それぞれ確率 p で左右または上下に反転 |
+| `RandomRotation(degrees)` / `RandomAffine(config)` | 画像中心から ±degrees 度。Affine の translate_x, translate_y は幅と高さに対する最大移動率、min_scale, max_scale は倍率、shear は水平せん断の最大角度（度） |
+| `ColorJitter(b, c, s, h)` | 明るさ、コントラスト、彩度をそれぞれ 1±指定値で調整し、色相を ±360h 度ずらす。最初の3引数は 0〜1、h は 0〜0.5 |
+| `GaussianNoise(sd)` / `RandomErasing(p, window, fill)` | 0〜1 換算の標準偏差で各成分にノイズを加算。または確率 p で矩形をグレー値 0〜255 で塗りつぶす |
+| `RandomApply(p, ops)` / `RandomChoice(ops)` | 確率 p で一連の操作を実行。または候補から1つを等確率で選択 |
+| `RandAugment(n, magnitude)` | 強度 0〜30 で幾何・色調変換など独自の12操作から復元抽出して 1〜64 回適用。反転色と自動コントラストは強度によらず適用 |
+
+`Window` は面積比 (0, 1] と縦横比（幅 ÷ 高さ）の範囲です。面積比は一様、縦横比は対数一様に選びます。10回試しても矩形が収まらなければ、拡縮付きクロップは縦横比に合わせて中央を切り抜き、部分消去はスキップします。
+
+## クラス別フォルダから学習用バッチを作る
+
+```sh
+(cd examples/folder && shiki run --policy policy.json)
+```
+
+[実行例](examples/folder/src/main.shiki)は同梱の `images/bars/` と `images/dots/` から計4枚を読み、CutMix と標準化を行います。クラス名、入力の形状 `[4, 3, 8, 8]`、2クラスの重みを出力します。ファイル操作には `Async` と `FileSystem` の効果を宣言し、読み取りを許可してください。
+
+1. `await data.image_folder("images", 100)?` でファイル名を索引化します（`import gazo.datasets as data`）。上限はディレクトリ込みの探索件数です。直下のフォルダがクラスで、その中のサブフォルダも同じクラスです。PNG、JPEG、BMP、TIFF の拡張子を対象に、クラス名と相対パス順に並べます。ファイル一覧があれば `data.from_paths(root, files)?` でも構築できます。
+2. `data.batches(ds.items.len(), 4, true, false, 42)?` で4件ずつシャッフルし、端数も残します。同じ seed ならバッチサイズやシャッフルの有無を変えても各インデックスの変換用 seed は同じです。エポックごとに変える場合は別の seed を渡します。
+3. 各バッチを `await data.load(ds, draws, ops)?` で読み込み、RGB8 画像を拡張します。画像の大きさが異なるときは、先に `RandomResizedCrop` で出力サイズをそろえます。
+4. 分類用には `mix.batch(items, mix.CutMix, 1.0, 42)?` または `mix.MixUp` が使えます（`import gazo.mix as mix`）。2枚以上の画像を自分以外と組み合わせ、対称ベータ分布から各組の混合比を抽選します。第3引数は分布の α（1e-6〜1e6）です。直接 `mix.mixup(a, b, weight)?` や `mix.cutmix(a, b, weight, seed)?` に1枚目の重みを渡すこともできます。CutMix は貼り付け範囲を画像内に切り詰め、実面積から重みを再計算します。
+5. 混合後の各 `Mixed` の `example` を集め、`data.collate(examples, mean, stddev)?` に渡します。返り値の `inputs` は NCHW 順の標準化済み `std.nn.Batch`（最大 1,048,576 要素）、`targets` は各画像のクラス確率です。混合しない場合は `load` の結果を直接渡せます。
+
 
 ## 2 枚の画像で同じ点を探す
 
@@ -140,6 +193,10 @@ fn rectify(image: g.Image, k: cam.Intrinsics, d: cam.Distortion) -> Result[g.Ima
 | [gazo.matching](src/matching.shiki) | 最近傍照合、相似変換の RANSAC、ゼロ平均正規化相互相関によるテンプレート検索 |
 | [gazo.texture](src/texture.shiki) | HOG、LBP、GLCM とコントラスト・非類似度・均質性・エネルギー・相関 |
 | [gazo.detect](src/detect.shiki) | LoG・DoG・DoH のスケール空間極値、直線・円の Hough 変換 |
+| [gazo.targets](src/targets.shiki) | RGB 画像、二値マスク、物体の枠、キーポイントの同期変換 |
+| [gazo.augment](src/augment.shiki) | シード指定によるデータ拡張、RandAugment、変換の再適用 |
+| [gazo.mix](src/mix.shiki) | 分類画像とラベルの MixUp・CutMix |
+| [gazo.datasets](src/datasets.shiki) | フォルダの索引化、バッチ単位の読み込みと標準化 |
 | [gazo.transforms](src/transforms.shiki) | 空間変換の合成、画像とマスクの同期変換、RGB 標準化と NCHW バッチ |
 
 ## 直線・円と明暗のかたまりを検出する
@@ -227,7 +284,9 @@ let batch = t.normalize([sample.image],
 shiki test
 (cd examples/vision && shiki run) > /tmp/gazo-vision
 (cd examples/matching && shiki run) > /tmp/gazo-matching
-node scripts/docs.mjs /tmp/gazo-matching < /tmp/gazo-vision
+(cd examples/folder && shiki run --policy policy.json)
+(cd examples/augmentation && shiki run) > /tmp/gazo-augmentation
+node scripts/docs.mjs /tmp/gazo-matching /tmp/gazo-augmentation < /tmp/gazo-vision
 ```
 
 [比較テスト](tests/reference.shiki) の期待値は OpenCV・scikit-image・SciPy の小さな数値配列から生成しています。再生成する場合のみ、NumPy、opencv-python-headless、scikit-image、SciPy のある環境で `python scripts/reference.py > tests/reference.shiki` を実行します。通常のテストには Python は不要です。
