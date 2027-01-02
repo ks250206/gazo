@@ -4,8 +4,9 @@ import assert from 'node:assert/strict'
 
 const api = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'))
 const declarations = [...api.functions, ...api.types, ...api.reexports]
+const qname = d => d.qualifiedName || d.name
 const contract = Object.fromEntries(declarations.map(d => [
-  d.name, [d.from || '', d.signature.replace(/\s+/g, ' ').trim()]
+  qname(d), [d.from || '', d.signature.replace(/\/\/[^\n]*/g, '').replace(/\s+/g, ' ').trim()]
 ]))
 assert.equal(Object.keys(contract).length, declarations.length)
 const baseline = JSON.parse(fs.readFileSync('api/v1.json', 'utf8'))
@@ -38,7 +39,8 @@ for (const file of fs.readdirSync('src').sort()) {
   })
 }
 for (const item of declarations) {
-  const {name,signature,from} = item
+  const {signature,from} = item
+  const name = qname(item)
   const localName = name.slice(name.indexOf('.')+1)
   const source = from && from!=='std.image' ? from+'.'+localName : name
   const kind = item.kind || (/^pub (async )?fn /.test(signature)?'fn':'struct')
